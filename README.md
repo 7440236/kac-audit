@@ -10,9 +10,10 @@
    - определяет ставку НДС по графам КАЦ (`22%` / `20%`);
    - сопоставляет позиции ЛСР и КАЦ в 4 уровня (точный шифр, наименование/ИНН + цена при сдвиге нумерации или опечатке даты, поставщик по ИНН, пометка отсутствия в КАЦ);
    - сворачивает одинаковые позиции с суммированием объемов по всем разделам ПД и сортирует реестр по убыванию общей стоимости.
-2. **Индексирует сборники `КП_*.pdf` (`scripts/extract_pdfs.py`):**
+2. **Индексирует сборники `КП_*.pdf` (`scripts/extract_pdfs.py` + `scripts/pdf_pipeline.py`):**
    - сопоставляет документы из КАЦ со страницами PDF по закладкам и номерам КП;
-   - проверяет наличие текстового слоя, ФИО подписанта, условий доставки, валютных оговорок и НДС;
+   - извлекает текст через многоуровневую цепочку с постраничным fallback: `pdf-inspector` (preflight) → `Docling` (`--mode technical`, таблицы в Markdown) → `pdftotext` (`poppler`) → `pypdf` → `pdfminer.six`, плюс опциональный `--ocr` (`Docling OCR` / `ocrmypdf`) для сканов;
+   - очищает текст от невидимых Unicode-символов, проверяет ФИО подписанта, условия доставки, валютные оговорки и НДС;
    - определяет наличие синей/фиолетовой печати и подписи в PDF или помечает ч/б сканы для визуальной проверки.
 3. **Проводит аудит по 11 критериям (`references/checklist-421pr.md`):**
    - **8 пунктов чек-листа:** вид документа, подпись и печать, срок действия `<= 6 мес.`, актуальность цены, соответствие проекту и единицам измерения, реквизиты поставщика (ИНН, КПП, сайт, ФИО), совпадение региона поставщика с регионом стройки, учет допзатрат (доставка, шефмонтаж, ЗСР, НДС).
@@ -37,19 +38,38 @@
 git clone https://github.com/7440236/kac-audit.git ~/.gemini/config/skills/kac-audit
 ```
 
-Требования: Python 3.9+ и библиотеки `openpyxl`, `pypdf`, `pillow`, `numpy`.
+Требования: Python 3.9+ и базовые библиотеки `openpyxl`, `pypdf`, `pillow`, `numpy`.
 
 ```bash
+# Базовые зависимости
 pip install openpyxl pypdf pillow numpy
+
+# Расширенный PDF-пайплайн (рекомендуется для сложных таблиц, кириллицы и сканов)
+brew install poppler                         # pdftotext, pdfinfo, pdfimages (на Linux: sudo apt install poppler-utils)
+pip install pdfminer.six docling "pdf-inspector>=1.15,<2"
+docling-tools models download                # предзагрузка весов Docling для офлайн-работы
+pip install ocrmac                           # на macOS: нативный русский OCR Apple Vision для Docling (--mode technical --ocr)
+brew install ocrmypdf tesseract-lang         # опционально, для --ocr в режиме --mode text
+```
+
+Проверить, какие PDF-инструменты доступны в окружении:
+```bash
+python3 ~/.gemini/config/skills/kac-audit/scripts/extract_pdfs.py --check
 ```
 
 ## Быстрый запуск скриптов
 
 ```bash
-# 1. Индексация PDF-сборников КП
+# 1. Индексация PDF-сборников КП (быстрый режим: pdftotext -> pypdf -> pdfminer)
 python3 ~/.gemini/config/skills/kac-audit/scripts/extract_pdfs.py \
   --pdf-dir "/путь/к/папке/КАЦ" \
   --out "./pdf_index.json"
+
+# Вариант с Docling (таблицы в Markdown), OCR для сканов и экспортом Markdown для grep/sed:
+python3 ~/.gemini/config/skills/kac-audit/scripts/extract_pdfs.py \
+  --pdf-dir "/путь/к/папке/КАЦ" \
+  --out "./pdf_index.json" \
+  --mode technical --ocr --export-markdown "./kp_md"
 
 # 2. Сборка итогового 5-вкладочного отчета Excel (11 pt)
 python3 ~/.gemini/config/skills/kac-audit/scripts/build_kac_audit_workbook.py \
@@ -80,6 +100,7 @@ kac-audit/
 │   ├── checklist-421pr.md             # Методика 11 проверок и типовые ошибки КАЦ
 │   └── excel-design-spec.md           # Спецификация оформления 5 листов Excel (11 pt)
 └── scripts/
-    ├── extract_pdfs.py                # Индексатор PDF-сборников КП
+    ├── pdf_pipeline.py                # Многоуровневый PDF-движок (pdf-inspector, Docling, poppler, pypdf, pdfminer, OCR)
+    ├── extract_pdfs.py                # Индексатор PDF-сборников КП (закладки, печати, текст/Markdown)
     └── build_kac_audit_workbook.py    # Генератор итоговой Excel-таблицы
 ```

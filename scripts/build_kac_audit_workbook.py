@@ -136,7 +136,8 @@ def main():
             return pdf_doc_cache[key]
         if not pdf_file or pdf_file not in pdf_idx or not doc_file:
             res = {"found": False, "pages_str": "Не найден в PDF", "has_text": False,
-                   "is_scan_only": False, "blue_px_max": 0, "has_fio": False,
+                   "is_scan_only": False, "is_ocr": False, "extractor": "",
+                   "encoding_issue": False, "blue_px_max": 0, "has_fio": False,
                    "has_delivery_incl": False, "has_pickup": False, "has_fx": False}
             pdf_doc_cache[key] = res
             return res
@@ -164,18 +165,31 @@ def main():
                 st, en = min(mp), max(mp)
         if st is None:
             res = {"found": False, "pages_str": "Не найден в PDF", "has_text": False,
-                   "is_scan_only": False, "blue_px_max": 0, "has_fio": False,
+                   "is_scan_only": False, "is_ocr": False, "extractor": "",
+                   "encoding_issue": False, "blue_px_max": 0, "has_fio": False,
                    "has_delivery_incl": False, "has_pickup": False, "has_fx": False}
         else:
             pages = pages_all[st - 1:en]
             all_text = "\n".join(pg["text"] for pg in pages)
             low = all_text.lower()
             has_text = any(pg["text_len"] > 40 for pg in pages)
+            ocr_pages = [pg for pg in pages if pg.get("ocr_applied")]
+            native_pages = [pg for pg in pages if pg["text_len"] > 40 and not pg.get("ocr_applied")]
+            is_ocr = bool(has_text and ocr_pages and not native_pages)
+            methods_cnt = Counter(
+                pg.get("extraction_method", "")
+                for pg in pages
+                if pg.get("extraction_method") and pg.get("extraction_method") != "none"
+            )
+            extractor = methods_cnt.most_common(1)[0][0] if methods_cnt else ""
             res = {
                 "found": True,
                 "pages_str": f"с. {st}" if st == en else f"с. {st}-{en}",
                 "has_text": has_text,
                 "is_scan_only": not has_text,
+                "is_ocr": is_ocr,
+                "extractor": extractor,
+                "encoding_issue": any(pg.get("encoding_issue") for pg in pages),
                 "blue_px_max": max((pg["blue_px"] for pg in pages), default=0),
                 "has_fio": bool(re.search(
                     r"(директор|менеджер|исполнитель|подготовил|составил|руководитель|начальник|специалист|инженер|и\.п\.|ип\s+[а-яё]+|[А-ЯЁ][а-яё]+\s+[А-ЯЁ]\.\s*[А-ЯЁ]\.)",
@@ -428,8 +442,9 @@ def main():
             warn = True
             issues.append(f"[п.1 Заверение] Прейскурант ({pdf_info['pages_str']}) без печати (проверить URL и дату).")
             recs.append("Убедиться, что на скриншоте прейскуранта видны URL-адрес и дата выгрузки.")
-        elif pdf_info["is_scan_only"]:
-            ch2 = f"Требует виз. проверки (ч/б скан, {pdf_info['pages_str']})"
+        elif pdf_info["is_scan_only"] or pdf_info.get("is_ocr"):
+            scan_lbl = "ч/б скан, OCR" if pdf_info.get("is_ocr") else "ч/б скан"
+            ch2 = f"Требует виз. проверки ({scan_lbl}, {pdf_info['pages_str']})"
             warn = True
             issues.append(f"[п.1 Заверение] Ч/б скан ({pdf_info['pages_str']}), требуется визуальная проверка.")
             recs.append("Проверить наличие подписи и печати на скане визуально.")
@@ -1175,7 +1190,16 @@ def main():
         else:
             fl, fn_st, lbl = fl_green, f_green, "✅ Пройдено"
 
-        layer = "Не найден" if not inf["found"] else ("Скан (без текста)" if inf["is_scan_only"] else "Текстовый PDF")
+        if not inf["found"]:
+            layer = "Не найден"
+        elif inf["is_scan_only"]:
+            layer = "Скан (без текста)"
+        elif inf.get("is_ocr"):
+            layer = "Скан (OCR)"
+        elif inf.get("extractor"):
+            layer = f"Текст ({inf['extractor']})"
+        else:
+            layer = "Текстовый PDF"
         fio_s = "-" if not inf["found"] or inf["is_scan_only"] else ("Да" if inf["has_fio"] else "Нет")
         deliv_s = "-" if not inf["found"] or inf["is_scan_only"] else ("Включена" if inf["has_delivery_incl"] else ("Самовывоз" if inf["has_pickup"] else "Не указана"))
         vals = [idx, pdf_f, doc_f, d["supplier"], d["city"], d["count"], round(d["sum_no_vat"], 2),
