@@ -38,7 +38,10 @@ description: >-
 - **Preflight (`pdf-inspector`, опционально):** определяет тип PDF, таблицы, битые кодировки и страницы, требующие OCR.
 - **Текстовый режим `--mode text` (по умолчанию, быстрый):** постраничный каскад `pdftotext` (`poppler`) → `pypdf` → `pdfminer.six`. Если на отдельной странице кириллица извлеклась с ошибками кодировки (`(cid:...)`, PUA, пусто), скрипт автоматически пробует следующий парсер для этой страницы.
 - **Табличный режим `--mode technical`:** `Docling` с распознаванием структуры таблиц (`do_table_structure=True`, экспорт в Markdown по страницам) и автоматическим откатом на текстовую цепочку, если `Docling` не установлен или вернул ошибку.
-- **Опциональный OCR (`--ocr`):** распознаёт сканы КП без текстового слоя (в `--mode technical --ocr` через `Docling` + `ocrmac` Apple Vision на macOS; в `--mode text --ocr` через `ocrmypdf` или напрямую `ocrmac` только по страницам-сканам), сохраняя признак скана для корректной проверки ЧЛ-2. При запуске на macOS через `ocrmac` нужен доступ к Apple Vision (вне изолированной песочницы).
+- **Опциональный OCR (`--ocr`):** распознаёт сканы КП без текстового слоя с сохранением признака скана для корректной проверки ЧЛ-2:
+  - на **macOS**: `ocrmac` (Apple Vision, `ru-RU + en-US`) работает и в `--mode text --ocr` (точечно по скан-страницам), и в `--mode technical --ocr` (`Docling`); при запуске нужен доступ к Apple Vision (вне изолированной песочницы);
+  - на **Windows / Linux**: автоматически подхватывается `tesseract` CLI (`rus+eng`), `easyocr` (`ru+en`) или `ocrmypdf` — в обоих режимах (`--mode text --ocr` и `--mode technical --ocr`).
+- **Кроссплатформенность (Windows / macOS / Linux):** на Windows используй `python` (или `py -3`) и путь `%USERPROFILE%\.gemini\config\skills\kac-audit\scripts\...` вместо `python3 ~/.gemini/...`; кодировка UTF-8 для консоли включается в скриптах автоматически.
 - **Проверка окружения:** при первом запуске или проблемах с чтением PDF можно выполнить диагностику:
   ```bash
   python3 ~/.gemini/config/skills/kac-audit/scripts/extract_pdfs.py --check

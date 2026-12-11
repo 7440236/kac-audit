@@ -34,27 +34,46 @@
 
 ## Установка (глобальный скилл Antigravity)
 
+**macOS / Linux:**
 ```bash
 git clone https://github.com/7440236/kac-audit.git ~/.gemini/config/skills/kac-audit
+```
+
+**Windows (PowerShell):**
+```powershell
+git clone https://github.com/7440236/kac-audit.git "$env:USERPROFILE\.gemini\config\skills\kac-audit"
 ```
 
 Требования: Python 3.9+ и базовые библиотеки `openpyxl`, `pypdf`, `pillow`, `numpy`.
 
 ```bash
-# Базовые зависимости
+# Базовые зависимости (macOS / Windows / Linux)
 pip install openpyxl pypdf pillow numpy
 
-# Расширенный PDF-пайплайн (рекомендуется для сложных таблиц, кириллицы и сканов)
-brew install poppler                         # pdftotext, pdfinfo, pdfimages (на Linux: sudo apt install poppler-utils)
+# Расширенный PDF-пайплайн (сложные таблицы, кириллица, preflight)
 pip install pdfminer.six docling "pdf-inspector>=1.15,<2"
 docling-tools models download                # предзагрузка весов Docling для офлайн-работы
-pip install ocrmac                           # на macOS: нативный русский OCR Apple Vision (работает и в --mode text --ocr, и в --mode technical --ocr)
-brew install ocrmypdf tesseract-lang         # опционально, для --ocr в режиме --mode text
+
+# Опционально: poppler (pdftotext/pdfinfo/pdfimages) и русский OCR для сканов КП (--ocr)
+# macOS:
+brew install poppler                         # pdftotext, pdfinfo, pdfimages
+pip install ocrmac                           # нативный русский OCR Apple Vision (в --mode text --ocr и --mode technical --ocr)
+
+# Windows (PowerShell):
+winget install oschwartz10612.Poppler        # опционально (добавить Library\bin в PATH)
+winget install UB-Mannheim.TesseractOCR      # русский OCR (выбрать язык rus при установке)
+# либо чисто Python-вариант OCR без системных утилит:
+pip install easyocr
+
+# Linux (Debian/Ubuntu):
+sudo apt install poppler-utils tesseract-ocr tesseract-ocr-rus
 ```
 
-Проверить, какие PDF-инструменты доступны в окружении:
+Проверить, какие PDF-инструменты доступны в окружении (вывод и команды установки автоматически подстраиваются под macOS / Windows / Linux):
 ```bash
 python3 ~/.gemini/config/skills/kac-audit/scripts/extract_pdfs.py --check
+# На Windows (PowerShell):
+python "$env:USERPROFILE\.gemini\config\skills\kac-audit\scripts\extract_pdfs.py" --check
 ```
 
 ## Быстрый запуск скриптов

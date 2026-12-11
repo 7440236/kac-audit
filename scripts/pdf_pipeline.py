@@ -146,15 +146,37 @@ def is_usable_page_text(text: str | None, min_chars: int = 30) -> bool:
 # Binary / Python package discovery
 # ---------------------------------------------------------------------------
 
+def _extra_bin_dirs() -> list[str]:
+    if sys.platform == "win32":
+        local_app = os.environ.get("LOCALAPPDATA", "")
+        prog_files = os.environ.get("ProgramFiles", r"C:\Program Files")
+        prog_files_x86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
+        dirs = [
+            os.path.join(prog_files, "Tesseract-OCR"),
+            os.path.join(prog_files_x86, "Tesseract-OCR"),
+            os.path.join(prog_files, "poppler", "Library", "bin"),
+            os.path.join(prog_files, "poppler", "bin"),
+        ]
+        if local_app:
+            dirs.extend([
+                os.path.join(local_app, "Programs", "Tesseract-OCR"),
+                os.path.join(local_app, "Microsoft", "WinGet", "Links"),
+            ])
+        return dirs
+    return list(_EXTRA_BIN_DIRS)
+
+
 def find_system_binary(name: str) -> str | None:
-    """Resolve a system binary on PATH, with macOS Homebrew fallbacks."""
+    """Resolve a system binary on PATH, with macOS Homebrew and Windows fallbacks."""
     found = shutil.which(name)
     if found:
         return found
-    for directory in _EXTRA_BIN_DIRS:
-        candidate = os.path.join(directory, name)
-        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
-            return candidate
+    names = [f"{name}.exe", name] if sys.platform == "win32" else [name]
+    for directory in _extra_bin_dirs():
+        for exe_name in names:
+            candidate = os.path.join(directory, exe_name)
+            if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                return candidate
     return None
 
 
@@ -166,7 +188,8 @@ def isolated_install_hint(module_name: str) -> str | None:
     executable = find_system_binary(module_name)
     if not executable:
         return None
-    venv_python = Path(executable).resolve().parent / "python"
+    py_name = "python.exe" if sys.platform == "win32" else "python"
+    venv_python = Path(executable).resolve().parent / py_name
     where = f"\n        {venv_python} scripts/extract_pdfs.py ..." if venv_python.exists() else ""
     return (
         f"команда `{module_name}` найдена в {executable} (изолированное окружение / pipx?).\n"
@@ -475,9 +498,15 @@ def _configure_docling_ocr(pipeline_options: Any) -> None:
         pipeline_options.ocr_options = EasyOcrOptions(lang=["ru", "en"])
         return
 
+    if sys.platform == "darwin":
+        ocr_hint = "pip install ocrmac (или brew install tesseract tesseract-lang)"
+    elif sys.platform == "win32":
+        ocr_hint = "winget install UB-Mannheim.TesseractOCR (с языком rus) или pip install easyocr"
+    else:
+        ocr_hint = "sudo apt install tesseract-ocr tesseract-ocr-rus или pip install easyocr"
     print(
         "  [warn] Docling OCR использует стандартный RapidOCR (без кириллицы). "
-        "Для качественного русского OCR на macOS установите: pip install ocrmac",
+        f"Для качественного русского OCR установите: {ocr_hint}",
         file=sys.stderr,
     )
 
@@ -601,6 +630,118 @@ def ocr_page_images_with_ocrmac(page_obj: Any) -> str | None:
     return clean_page_text("\n\n".join(c for c in chunks if c.strip())) if chunks else ""
 
 
+_EASYOCR_READER: Any = None
+
+
+def ocr_page_images_with_tesseract(
+    page_obj: Any,
+    *,
+    languages: str = "rus+eng",
+) -> str | None:
+    """Cross-platform Russian+English OCR on a scanned page's images via Tesseract CLI.
+
+    Works on Windows, Linux, and macOS with zero extra Python packages beyond Pillow.
+    """
+    tesseract_bin = find_system_binary("tesseract")
+    if not tesseract_bin:
+        return None
+    try:
+        from PIL import Image
+    except ImportError:
+        return None
+
+    chunks: list[str] = []
+    try:
+        imgs = list(page_obj.images)
+    except Exception:
+        return None
+
+    for im_obj in imgs:
+        try:
+            img = Image.open(io.BytesIO(im_obj.data)).convert("RGB")
+            if max(img.size) < 250:
+                continue
+            buf = io.BytesIO()
+            img.save(buf, format="PNG")
+            res = subprocess.run(
+                [tesseract_bin, "stdin", "stdout", "-l", languages],
+                input=buf.getvalue(),
+                capture_output=True,
+                timeout=60,
+            )
+            if res.returncode == 0:
+                txt = res.stdout.decode("utf-8", errors="replace").strip()
+                if txt:
+                    chunks.append(txt)
+        except Exception:
+            continue
+
+    return clean_page_text("\n\n".join(chunks)) if chunks else ""
+
+
+def ocr_page_images_with_easyocr(page_obj: Any) -> str | None:
+    """Cross-platform Russian+English OCR on a scanned page's images via EasyOCR."""
+    global _EASYOCR_READER
+    if not python_module_available("easyocr"):
+        return None
+    try:
+        import easyocr
+        import numpy as np
+        from PIL import Image
+    except ImportError:
+        return None
+
+    try:
+        imgs = list(page_obj.images)
+    except Exception:
+        return None
+
+    chunks: list[str] = []
+    for im_obj in imgs:
+        try:
+            img = Image.open(io.BytesIO(im_obj.data)).convert("RGB")
+            if max(img.size) < 250:
+                continue
+            if _EASYOCR_READER is None:
+                _EASYOCR_READER = easyocr.Reader(["ru", "en"], gpu=False, verbose=False)
+            lines = _EASYOCR_READER.readtext(np.asarray(img), detail=0, paragraph=True)
+            txt = "\n".join(str(ln) for ln in lines if ln)
+            if txt.strip():
+                chunks.append(txt)
+        except Exception:
+            continue
+
+    return clean_page_text("\n\n".join(chunks)) if chunks else ""
+
+
+def ocr_page_images(
+    page_obj: Any,
+    *,
+    ocr_lang: str = "rus+eng",
+) -> tuple[str | None, str]:
+    """Run the best locally installed direct image OCR backend on a scanned page.
+
+    Order:
+      1. macOS: ocrmac (Apple Vision, ru-RU + en-US)
+      2. All OS (Windows/Linux/macOS): Tesseract CLI (-l rus+eng)
+      3. All OS: EasyOCR (ru + en)
+    Returns (extracted_text_or_none, backend_name).
+    """
+    if sys.platform == "darwin" and python_module_available("ocrmac"):
+        txt = ocr_page_images_with_ocrmac(page_obj)
+        if is_usable_page_text(txt):
+            return txt, "ocrmac"
+    if find_system_binary("tesseract") is not None:
+        txt = ocr_page_images_with_tesseract(page_obj, languages=ocr_lang)
+        if is_usable_page_text(txt):
+            return txt, "tesseract"
+    if python_module_available("easyocr"):
+        txt = ocr_page_images_with_easyocr(page_obj)
+        if is_usable_page_text(txt):
+            return txt, "easyocr"
+    return None, ""
+
+
 def ocr_pdf_with_ocrmypdf(
     pdf_path: str,
     *,
@@ -642,80 +783,111 @@ def ocr_pdf_with_ocrmypdf(
 # Preflight dependency report (--check)
 # ---------------------------------------------------------------------------
 
-DEPENDENCY_GROUPS = [
-    {
-        "label": "kac-audit (базовые пакеты: закладки, печати/подписи, Excel)",
-        "modules": [
-            ("pypdf", "pypdf"),
-            ("PIL", "pillow"),
-            ("numpy", "numpy"),
-            ("openpyxl", "openpyxl"),
-        ],
-        "any_of_modules": False,
-        "required": True,
-        "system": [],
-        "note": "обязательны для индексации КП_*.pdf и сборки 5-вкладочного отчета Excel",
-    },
-    {
-        "label": "PDF preflight / классификация (pdf-inspector)",
-        "modules": [("pdf_inspector", "pdf-inspector>=1.15,<2")],
-        "any_of_modules": True,
-        "system": [],
-        "note": "определяет сканы, сложные таблицы и битые кодировки до парсинга",
-    },
-    {
-        "label": "PDF текстовая цепочка (--mode text и fallback)",
-        "modules": [
-            ("pypdf", "pypdf"),
-            ("pdfminer", "pdfminer.six"),
-        ],
-        "any_of_modules": True,
-        "any_tool_suffices": True,
-        "required": True,
-        "system": [
-            ("pdftotext", "poppler", "brew install poppler  # или sudo apt install poppler-utils"),
-        ],
-        "note": "нужен хотя бы один: pdftotext (быстрее и точнее с кириллицей) -> pypdf -> pdfminer.six",
-    },
-    {
-        "label": "PDF метаданные и подсчёт изображений (poppler)",
-        "modules": [],
-        "any_of_modules": True,
-        "system": [
-            ("pdfinfo", "poppler", "brew install poppler  # или sudo apt install poppler-utils"),
-            ("pdfimages", "poppler", "brew install poppler  # или sudo apt install poppler-utils"),
-        ],
-        "note": "ускоряют подсчёт страниц и встроенных изображений (есть fallback на pypdf)",
-    },
-    {
-        "label": "PDF таблицы и вёрстка (--mode technical)",
-        "modules": [("docling", "docling")],
-        "any_of_modules": True,
-        "system": [],
-        "note": "экспорт таблиц КП в Markdown; без него идёт откат на текстовую цепочку",
-    },
-    {
-        "label": "PDF OCR для сканов КП (--ocr)",
-        "modules": [("ocrmac", "ocrmac")],
-        "any_of_modules": True,
-        "any_tool_suffices": True,
-        "system": [
-            ("ocrmypdf", "ocrmypdf + tesseract-lang", "brew install ocrmypdf tesseract-lang"),
-        ],
-        "note": "распознавание русских сканов КП: ocrmac (Apple Vision в Docling --mode technical --ocr) или ocrmypdf",
-    },
-]
+def build_dependency_groups(platform: str | None = None) -> list[dict[str, Any]]:
+    """Build OS-appropriate dependency groups for `--check` (macOS, Windows, Linux)."""
+    plat = platform or sys.platform
+    if plat == "win32":
+        poppler_hint = "winget install oschwartz10612.Poppler  # затем добавьте Library\\bin в PATH"
+        ocr_modules = [("easyocr", "easyocr")]
+        ocr_system = [
+            ("tesseract", "Tesseract OCR (rus)", "winget install UB-Mannheim.TesseractOCR  # выберите русский язык (rus)"),
+            ("ocrmypdf", "ocrmypdf", "pip install ocrmypdf  # требует Tesseract и Ghostscript"),
+        ]
+        ocr_note = "распознавание русских сканов КП: Tesseract OCR, EasyOCR (pip install easyocr) или ocrmypdf"
+    elif plat == "darwin":
+        poppler_hint = "brew install poppler"
+        ocr_modules = [("ocrmac", "ocrmac")]
+        ocr_system = [
+            ("tesseract", "Tesseract OCR", "brew install tesseract tesseract-lang"),
+            ("ocrmypdf", "ocrmypdf", "brew install ocrmypdf tesseract-lang"),
+        ]
+        ocr_note = "распознавание русских сканов КП: ocrmac (Apple Vision), Tesseract OCR или ocrmypdf"
+    else:
+        poppler_hint = "sudo apt install poppler-utils"
+        ocr_modules = [("easyocr", "easyocr")]
+        ocr_system = [
+            ("tesseract", "Tesseract OCR (rus)", "sudo apt install tesseract-ocr tesseract-ocr-rus"),
+            ("ocrmypdf", "ocrmypdf", "sudo apt install ocrmypdf tesseract-ocr-rus"),
+        ]
+        ocr_note = "распознавание русских сканов КП: Tesseract OCR, EasyOCR или ocrmypdf"
+
+    return [
+        {
+            "label": "kac-audit (базовые пакеты: закладки, печати/подписи, Excel)",
+            "modules": [
+                ("pypdf", "pypdf"),
+                ("PIL", "pillow"),
+                ("numpy", "numpy"),
+                ("openpyxl", "openpyxl"),
+            ],
+            "any_of_modules": False,
+            "required": True,
+            "system": [],
+            "note": "обязательны для индексации КП_*.pdf и сборки 5-вкладочного отчета Excel",
+        },
+        {
+            "label": "PDF preflight / классификация (pdf-inspector)",
+            "modules": [("pdf_inspector", "pdf-inspector>=1.15,<2")],
+            "any_of_modules": True,
+            "system": [],
+            "note": "определяет сканы, сложные таблицы и битые кодировки до парсинга",
+        },
+        {
+            "label": "PDF текстовая цепочка (--mode text и fallback)",
+            "modules": [
+                ("pypdf", "pypdf"),
+                ("pdfminer", "pdfminer.six"),
+            ],
+            "any_of_modules": True,
+            "any_tool_suffices": True,
+            "required": True,
+            "system": [
+                ("pdftotext", "poppler", poppler_hint),
+            ],
+            "note": "нужен хотя бы один: pdftotext (быстрее и точнее с кириллицей) -> pypdf -> pdfminer.six",
+        },
+        {
+            "label": "PDF метаданные и подсчёт изображений (poppler)",
+            "modules": [],
+            "any_of_modules": True,
+            "system": [
+                ("pdfinfo", "poppler", poppler_hint),
+                ("pdfimages", "poppler", poppler_hint),
+            ],
+            "note": "ускоряют подсчёт страниц и встроенных изображений (есть fallback на pypdf)",
+        },
+        {
+            "label": "PDF таблицы и вёрстка (--mode technical)",
+            "modules": [("docling", "docling")],
+            "any_of_modules": True,
+            "system": [],
+            "note": "экспорт таблиц КП в Markdown; без него идёт откат на текстовую цепочку",
+        },
+        {
+            "label": "PDF OCR для сканов КП (--ocr)",
+            "modules": ocr_modules,
+            "any_of_modules": True,
+            "any_tool_suffices": True,
+            "system": ocr_system,
+            "note": ocr_note,
+        },
+    ]
 
 
-def run_dependency_check() -> int:
-    """Print per-group PDF & kac-audit dependency report with install hints."""
+DEPENDENCY_GROUPS = build_dependency_groups()
+
+
+def run_dependency_check(platform: str | None = None) -> int:
+    """Print per-group PDF & kac-audit dependency report with OS-aware install hints."""
+    plat = platform or sys.platform
+    groups = build_dependency_groups(plat)
     print("kac-audit — проверка PDF-инструментов и зависимостей\n")
-    print(f"Python: {sys.executable}\n")
+    print(f"Python: {sys.executable} ({plat})\n")
 
     missing_pip: list[str] = []
     missing_sys: list[tuple[str, str]] = []
 
-    for group in DEPENDENCY_GROUPS:
+    for group in groups:
         print(f"  {group['label']}")
         present_mod = []
         absent_mod = []

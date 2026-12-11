@@ -45,7 +45,7 @@ from pdf_pipeline import (
     has_broken_encoding,
     inspect_pdf,
     is_usable_page_text,
-    ocr_page_images_with_ocrmac,
+    ocr_page_images,
     ocr_pdf_with_ocrmypdf,
     python_module_available,
     run_dependency_check,
@@ -319,28 +319,43 @@ def index_single_pdf(
             finally:
                 if ocr_tmp is not None:
                     ocr_tmp.cleanup()
-        elif sys.platform == "darwin" and python_module_available("ocrmac") and reader is not None:
+        elif reader is not None and (
+            (sys.platform == "darwin" and python_module_available("ocrmac"))
+            or find_system_binary("tesseract") is not None
+            or python_module_available("easyocr")
+        ):
             recovered_any = False
             for i in scanned_indices:
                 if i >= len(reader.pages):
                     continue
-                rec_txt = ocr_page_images_with_ocrmac(reader.pages[i])
+                rec_txt, backend = ocr_page_images(reader.pages[i], ocr_lang=ocr_lang)
                 if is_usable_page_text(rec_txt):
                     raw_texts[i] = rec_txt or ""
-                    methods[i] = "ocrmac"
+                    methods[i] = backend
                     ocr_flags[i] = True
                     encoding_flags[i] = has_broken_encoding(raw_texts[i])
                     recovered_any = True
             if not recovered_any:
+                extra = (
+                    " (в изолированной песочнице Apple Vision может быть заблокирован)"
+                    if sys.platform == "darwin" and python_module_available("ocrmac")
+                    else ""
+                )
                 print(
-                    f"  [warn] {fn}: ocrmac не вернул текст на {len(scanned_indices)} скан-стр. "
-                    "(в изолированной песочнице Apple Vision может быть заблокирован).",
+                    f"  [warn] {fn}: OCR не вернул текст на {len(scanned_indices)} скан-стр.{extra}.",
                     file=sys.stderr,
                 )
         else:
+            install_hint = (
+                "pip install ocrmac"
+                if sys.platform == "darwin"
+                else "winget install UB-Mannheim.TesseractOCR или pip install easyocr"
+                if sys.platform == "win32"
+                else "sudo apt install tesseract-ocr tesseract-ocr-rus или pip install easyocr"
+            )
             print(
                 f"  [warn] {fn}: --ocr запрошен для {len(scanned_indices)} скан-стр., "
-                "но не найдены ни ocrmypdf, ни ocrmac (pip install ocrmac).",
+                f"но OCR-движок не установлен ({install_hint}).",
                 file=sys.stderr,
             )
 
