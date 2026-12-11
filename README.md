@@ -1,49 +1,85 @@
 # kac-audit
 
-Agent skill for auditing construction cost estimates (ЛСР), market price analyses (КАЦ), and commercial proposal PDF bundles (`КП_*.pdf`) under Russian Ministry of Construction Order **№ 421/пр**.
+Скилл для AI-агента по полному аудиту локальных сметных расчетов (ЛСР), таблиц конъюнктурного анализа цен (КАЦ) и сборников коммерческих предложений (`КП_*.pdf`) на соответствие **Приказу Минстроя РФ № 421/пр**.
 
-## What it does
+## Что делает скилл
 
-1. **Extracts & deduplicates LSRs:** collects all non-collection commercial-proposal positions (`ТЦ`), automatically drops older duplicate LSR versions, detects VAT rate (`22%` / `20%`), aggregates identical items across sections of project documentation (`Разделы ПД`), and sorts descending by total cost.
-2. **Indexes `КП_*.pdf` bundles (`scripts/extract_pdfs.py`):** extracts bookmarks, page ranges, text layer (contact person / delivery / currency / VAT flags), and detects blue/violet stamps & wet-ink signatures vs B&W scans.
-3. **Runs an 11-point audit (`references/checklist-421pr.md`):**
-   - 8-point document checklist (document type, signature/stamp, date <= 6 months, current price, project/unit match, supplier requisites, region match, extra costs/delivery/VAT).
-   - 3 Methodology 421/пр checks (`>= 3` offers from unique INNs, minimum price selection & VAT stripping arithmetic, `ТЦ` resource coding & LSR sync).
-4. **Open-source market price check (`>= 3` suppliers):** compares estimate unit prices (with VAT) against open-market averages with supplier URLs in remarks and cell-level color coding on unit prices (`H`, `I`, `L`):
-   - `<= 20%`: light green
-   - `20% - 40%`: light yellow
-   - `> 40%`: light red
-   - Unverified / bespoke ("цена по запросу"): no fill
-5. **Builds a 5-sheet 11 pt Excel workbook (`scripts/build_kac_audit_workbook.py`):**
-   - `Сводная по КП` (4 grouped super-headers, collapsible checklist columns `Q-AA`, dynamic `SUBTOTAL(9, ...)` banner above filter)
-   - `Аудит КАЦ (421пр)` (4-column `kac-checker` report)
-   - `Детализация по ЛСР`
-   - `Сводка по чек-листу` (criteria pass rates, section breakdown, color legend)
-   - `Проверка файлов КП (PDF)` (document-level audit with row-level status colors)
+1. **Собирает и очищает данные из ЛСР и КАЦ:**
+   - извлекает все позиции материалов и оборудования по коммерческим предложениям (шифры `ТЦ`);
+   - находит дубликаты ЛСР в папках с разными датами и берет в расчет только актуальную версию;
+   - определяет ставку НДС по графам КАЦ (`22%` / `20%`);
+   - сопоставляет позиции ЛСР и КАЦ в 4 уровня (точный шифр, наименование/ИНН + цена при сдвиге нумерации или опечатке даты, поставщик по ИНН, пометка отсутствия в КАЦ);
+   - сворачивает одинаковые позиции с суммированием объемов по всем разделам ПД и сортирует реестр по убыванию общей стоимости.
+2. **Индексирует сборники `КП_*.pdf` (`scripts/extract_pdfs.py`):**
+   - сопоставляет документы из КАЦ со страницами PDF по закладкам и номерам КП;
+   - проверяет наличие текстового слоя, ФИО подписанта, условий доставки, валютных оговорок и НДС;
+   - определяет наличие синей/фиолетовой печати и подписи в PDF или помечает ч/б сканы для визуальной проверки.
+3. **Проводит аудит по 11 критериям (`references/checklist-421pr.md`):**
+   - **8 пунктов чек-листа:** вид документа, подпись и печать, срок действия `<= 6 мес.`, актуальность цены, соответствие проекту и единицам измерения, реквизиты поставщика (ИНН, КПП, сайт, ФИО), совпадение региона поставщика с регионом стройки, учет допзатрат (доставка, шефмонтаж, ЗСР, НДС).
+   - **3 проверки по Методике № 421/пр:** не менее 3 предложений от разных поставщиков (уникальные ИНН), выбор минимальной цены и арифметика очистки НДС, корректность кодирования `ТЦ` и синхронизация с ЛСР.
+4. **Выполняет рыночную проверку цен по открытым источникам (`>= 3` поставщиков):**
+   - сравнивает сметную цену за единицу (с НДС) со среднерыночной и записывает ссылки на сайты поставщиков в примечания;
+   - раскрашивает **только ячейки цены за единицу (`H`, `I`, `L`)**:
+     - отклонение `<= 20%` - светло-зеленый;
+     - отклонение `20% - 40%` - светло-желтый;
+     - отклонение `> 40%` - светло-красный;
+     - позиции без 3 открытых предложений (индивидуальное изготовление, «цена по запросу») - без заливки.
+5. **Формирует готовую 5-вкладочную Excel-таблицу 11 pt (`scripts/build_kac_audit_workbook.py`):**
+   - `Сводная по КП` - главная таблица с 4 блоками супер-заголовков, сворачиваемой группой чек-листа (`Q`-`AA`) и динамическими итогами `SUBTOTAL(9, ...)` над шапкой фильтра;
+   - `Аудит КАЦ (421пр)` - структурированный отчет (`Позиция в КАЦ`, `Статус ✅/⚠️/❌`, `Выявленные несоответствия`, `Рекомендация по исправлению`);
+   - `Детализация по ЛСР` - все исходные строки `ТЦ` в разрезе объектов и смет;
+   - `Сводка по чек-листу` - статистика по 11 критериям, разбивка сумм по разделам ПД, легенда цветов и замечания по исходным файлам;
+   - `Проверка файлов КП (PDF)` - аудит всех обосновывающих документов с полной цветовой заливкой строк по статусу проверки.
 
-## Installation (Antigravity / global skill)
+## Установка (глобальный скилл Antigravity)
 
 ```bash
-git clone <repo-url> ~/.gemini/config/skills/kac-audit
+git clone https://github.com/7440236/kac-audit.git ~/.gemini/config/skills/kac-audit
 ```
 
-Requires Python 3.9+ with `openpyxl`, `pypdf`, `pillow`, `numpy`.
-
-## Quick Usage
+Требования: Python 3.9+ и библиотеки `openpyxl`, `pypdf`, `pillow`, `numpy`.
 
 ```bash
-# 1. Index KP PDF bundles
+pip install openpyxl pypdf pillow numpy
+```
+
+## Быстрый запуск скриптов
+
+```bash
+# 1. Индексация PDF-сборников КП
 python3 ~/.gemini/config/skills/kac-audit/scripts/extract_pdfs.py \
-  --pdf-dir "/path/to/КАЦ" \
+  --pdf-dir "/путь/к/папке/КАЦ" \
   --out "./pdf_index.json"
 
-# 2. Build 5-sheet 11 pt Excel audit workbook
+# 2. Сборка итогового 5-вкладочного отчета Excel (11 pt)
 python3 ~/.gemini/config/skills/kac-audit/scripts/build_kac_audit_workbook.py \
-  --lsr-dir "/path/to/Сметы" \
-  --kac-dir "/path/to/КАЦ" \
+  --lsr-dir "/путь/к/папке/Сметы" \
+  --kac-dir "/путь/к/папке/КАЦ" \
   --pdf-index "./pdf_index.json" \
   --market-json "./market_prices.json" \
+  --region-label "СПб/ЛО" \
   --audit-date "2026-12-11" \
   --q-end "2026-09-30" \
   --out "./Реестр_позиций_КП_КАЦ.xlsx"
+```
+
+## Использование в чате с агентом
+
+Укажи путь к папке со сметами и КАЦ и напиши:
+```text
+Проанализируй сметы и КАЦ по скиллу /kac-audit
+```
+
+## Структура репозитория
+
+```text
+kac-audit/
+├── SKILL.md                           # Инструкция и пошаговый сценарий для агента
+├── README.md                          # Описание и инструкция по установке
+├── references/
+│   ├── checklist-421pr.md             # Методика 11 проверок и типовые ошибки КАЦ
+│   └── excel-design-spec.md           # Спецификация оформления 5 листов Excel (11 pt)
+└── scripts/
+    ├── extract_pdfs.py                # Индексатор PDF-сборников КП
+    └── build_kac_audit_workbook.py    # Генератор итоговой Excel-таблицы
 ```
