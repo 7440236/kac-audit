@@ -48,7 +48,7 @@ pip install openpyxl pypdf pillow numpy
 brew install poppler                         # pdftotext, pdfinfo, pdfimages (на Linux: sudo apt install poppler-utils)
 pip install pdfminer.six docling "pdf-inspector>=1.15,<2"
 docling-tools models download                # предзагрузка весов Docling для офлайн-работы
-pip install ocrmac                           # на macOS: нативный русский OCR Apple Vision для Docling (--mode technical --ocr)
+pip install ocrmac                           # на macOS: нативный русский OCR Apple Vision (работает и в --mode text --ocr, и в --mode technical --ocr)
 brew install ocrmypdf tesseract-lang         # опционально, для --ocr в режиме --mode text
 ```
 

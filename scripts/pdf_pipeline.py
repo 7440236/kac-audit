@@ -59,6 +59,7 @@ _KANGXI_RADICAL_FOLD = str.maketrans({
 _PDF_HYPHEN_WRAP = re.compile(r"(\w)-\n(\w)")
 _CID_TOKEN_RE = re.compile(r"\(cid:\d+\)")
 _READABLE_CHAR_RE = re.compile(r"[A-Za-zА-Яа-яЁё0-9]")
+_MD_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 
 _EXTRA_BIN_DIRS = ("/opt/homebrew/bin", "/usr/local/bin")
 
@@ -125,11 +126,20 @@ def has_broken_encoding(text: str) -> bool:
     return False
 
 
+def visible_text_len(text: str | None) -> int:
+    """Character length ignoring whitespace and Docling HTML comments like `<!-- image -->`."""
+    if not text:
+        return 0
+    without_comments = _MD_COMMENT_RE.sub(" ", text)
+    return len(" ".join(without_comments.split()))
+
+
 def is_usable_page_text(text: str | None, min_chars: int = 30) -> bool:
     if not text:
         return False
-    compact = " ".join(text.split())
-    return len(compact) > min_chars and not has_broken_encoding(text)
+    without_comments = _MD_COMMENT_RE.sub(" ", text)
+    compact = " ".join(without_comments.split())
+    return len(compact) > min_chars and not has_broken_encoding(without_comments)
 
 
 # ---------------------------------------------------------------------------
@@ -544,6 +554,51 @@ def extract_pages_docling(
             file=sys.stderr,
         )
         return None, f"docling_failed:{type(exc).__name__}"
+
+
+def ocr_page_images_with_ocrmac(page_obj: Any) -> str | None:
+    """Fast macOS Apple Vision OCR directly on a scanned page's embedded images.
+
+    Avoids running full Docling across 200+ text pages when only a handful of
+    pages in a КП_*.pdf collection are scans.
+    """
+    if sys.platform != "darwin" or not python_module_available("ocrmac"):
+        return None
+    try:
+        from PIL import Image
+        from ocrmac import ocrmac
+    except ImportError:
+        return None
+
+    chunks: list[str] = []
+    try:
+        imgs = list(page_obj.images)
+    except Exception:
+        return None
+
+    for im_obj in imgs:
+        try:
+            img = Image.open(io.BytesIO(im_obj.data)).convert("RGB")
+            w, h = img.size
+            if max(w, h) < 250:
+                continue  # skip tiny logos/icons
+            rows = ocrmac.OCR(
+                img,
+                recognition_level="accurate",
+                language_preference=["ru-RU", "en-US"],
+            ).recognize()
+            if not rows:
+                continue
+            # Vision bbox is (x, y, w, h) with y=0 at bottom -> sort top-to-bottom, left-to-right
+            rows_sorted = sorted(
+                rows,
+                key=lambda item: (-round(item[2][1], 2), item[2][0]),
+            )
+            chunks.append("\n".join(txt for txt, _conf, _bbox in rows_sorted if txt))
+        except Exception:
+            continue
+
+    return clean_page_text("\n\n".join(c for c in chunks if c.strip())) if chunks else ""
 
 
 def ocr_pdf_with_ocrmypdf(

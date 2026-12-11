@@ -45,10 +45,12 @@ from pdf_pipeline import (
     has_broken_encoding,
     inspect_pdf,
     is_usable_page_text,
+    ocr_page_images_with_ocrmac,
     ocr_pdf_with_ocrmypdf,
     python_module_available,
     run_dependency_check,
     sanitize_extracted_text,
+    visible_text_len,
 )
 
 
@@ -93,13 +95,13 @@ def flatten_outline(reader: Any, outline: Any, depth: int = 0) -> list[dict[str,
 
 def _pick_best_fallback(candidates: list[tuple[str, str]]) -> tuple[str, str]:
     """Choose best candidate when none passed strict usability threshold."""
-    non_empty = [(m, t) for m, t in candidates if t and t.strip()]
+    non_empty = [(m, t) for m, t in candidates if visible_text_len(t) > 0]
     if not non_empty:
         return "none", ""
-    # Prefer candidates without broken encoding, then longest cleaned text.
+    # Prefer candidates without broken encoding, then longest visible text.
     clean = [(m, t) for m, t in non_empty if not has_broken_encoding(t)]
     pool = clean if clean else non_empty
-    return max(pool, key=lambda pair: len(" ".join(pair[1].split())))
+    return max(pool, key=lambda pair: visible_text_len(pair[1]))
 
 
 def index_single_pdf(
@@ -278,7 +280,7 @@ def index_single_pdf(
             inspector_encoding_flag and not is_usable_page_text(raw_texts[i])
         )
 
-    # 7. Optional ocrmypdf recovery for scanned pages (when --ocr is set and Docling didn't OCR)
+    # 7. Optional OCR recovery for scanned pages (ocrmypdf or fast macOS Apple Vision ocrmac)
     scanned_indices = [
         i for i in range(num_pages)
         if not is_usable_page_text(raw_texts[i])
@@ -317,10 +319,28 @@ def index_single_pdf(
             finally:
                 if ocr_tmp is not None:
                     ocr_tmp.cleanup()
-        elif not docling_did_ocr:
+        elif sys.platform == "darwin" and python_module_available("ocrmac") and reader is not None:
+            recovered_any = False
+            for i in scanned_indices:
+                if i >= len(reader.pages):
+                    continue
+                rec_txt = ocr_page_images_with_ocrmac(reader.pages[i])
+                if is_usable_page_text(rec_txt):
+                    raw_texts[i] = rec_txt or ""
+                    methods[i] = "ocrmac"
+                    ocr_flags[i] = True
+                    encoding_flags[i] = has_broken_encoding(raw_texts[i])
+                    recovered_any = True
+            if not recovered_any:
+                print(
+                    f"  [warn] {fn}: ocrmac не вернул текст на {len(scanned_indices)} скан-стр. "
+                    "(в изолированной песочнице Apple Vision может быть заблокирован).",
+                    file=sys.stderr,
+                )
+        else:
             print(
                 f"  [warn] {fn}: --ocr запрошен для {len(scanned_indices)} скан-стр., "
-                "но ocrmypdf не установлен (brew install ocrmypdf tesseract-lang).",
+                "но не найдены ни ocrmypdf, ни ocrmac (pip install ocrmac).",
                 file=sys.stderr,
             )
 
@@ -336,8 +356,7 @@ def index_single_pdf(
         i = idx - 1
         sanitized, removed = sanitize_extracted_text(raw_texts[i])
         total_invisible_removed += removed
-        txt_clean = " ".join(sanitized.split())
-        tlen = len(txt_clean)
+        tlen = visible_text_len(sanitized)
         if tlen > 30:
             text_pages += 1
         if ocr_flags[i]:
