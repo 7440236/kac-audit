@@ -48,6 +48,32 @@ def norm_key(s):
     return norm_text(s).lower().replace("ё", "е")
 
 
+def _norm_sup_key(s):
+    cleaned = re.sub(r"[«»\"']+", " ", str(s or ""))
+    return norm_key(cleaned)
+
+
+def classify_doc_type(doc_file):
+    """Classify justifying document type from KAC col 32 with or without square brackets."""
+    s_raw = norm_text(doc_file)
+    if not s_raw:
+        return "warn", "Замечание (вид не указан)"
+    m_dt = re.search(r"\[([^\[\]]+)\]", s_raw)
+    bracket_head = m_dt.group(1).split("№")[0].strip() if m_dt else ""
+    candidates = [bracket_head, s_raw] if bracket_head else [s_raw]
+    for cand in candidates:
+        low = cand.lower().replace("ё", "е")
+        if re.search(r"коммерческ[а-я]+\s+предложен|(?<![а-яa-z0-9])(?:ткп|кп)(?![а-яa-z])", low):
+            return "ok", "Да (КП)"
+        if re.search(r"прейскурант|прайс[\s\-_]*лист|(?<![а-яa-z0-9])прайс(?![а-яa-z])|каталог\s+цен", low):
+            return "ok", "Да (Прейскурант)"
+        if re.search(r"счет[\s\-_]*оферт|(?<![а-яa-z0-9])оферт[аы](?![а-яa-z])", low):
+            return "ok", "Да (Счет-оферта)"
+        if re.search(r"(?<![а-яa-z0-9])счет(?![а-яa-z])", low):
+            return "warn", "Замечание (Счет - проверить оферту)"
+    return "warn", f"Замечание ({bracket_head or 'вид не указан'})"
+
+
 _LATIN_TO_CYR_HOMOGLYPHS = str.maketrans({
     "a": "а", "b": "в", "c": "с", "e": "е", "h": "н",
     "k": "к", "m": "м", "o": "о", "p": "р", "t": "т",
@@ -488,7 +514,12 @@ class PdfMatcher:
             bookmarks = []
             for i, bm in enumerate(out):
                 st = bm["page"]
-                en = out[i + 1]["page"] - 1 if i + 1 < len(out) else num_p
+                cur_depth = bm.get("depth", 0)
+                en = num_p
+                for j in range(i + 1, len(out)):
+                    if out[j].get("depth", 0) <= cur_depth:
+                        en = out[j]["page"] - 1
+                        break
                 if en < st:
                     en = st
                 title = bm.get("title", "")
@@ -510,6 +541,7 @@ class PdfMatcher:
                 "num_pages": num_p,
                 "outline_count": len(bookmarks),
                 "is_bundle": is_bundle,
+                "has_pdf_sig": bool(data.get("has_pdf_sig")),
                 "bookmarks": bookmarks,
                 "pages": pages_all,
                 "folded_pages": folded_pages,
@@ -536,7 +568,8 @@ class PdfMatcher:
             "ambiguous": ambiguous, "candidates": list(candidates or []), "empty_pdf": empty_pdf,
             "pages_str": pstr, "has_text": False,
             "is_scan_only": False, "is_ocr": False, "extractor": "",
-            "encoding_issue": False, "blue_px_max": 0, "has_fio": False, "has_position": False,
+            "encoding_issue": False, "blue_px_max": 0, "has_eds": False, "has_no_vat": False,
+            "has_fio": False, "has_position": False,
             "has_delivery_incl": False, "has_pickup": False, "has_fx": False,
         }
 
@@ -575,6 +608,33 @@ class PdfMatcher:
             )
             and re.search(r"(?:[А-ЯЁ][а-яё]{2,}\s+[А-ЯЁ][а-яё]{2,})", all_text)
         )
+        low_e = low.replace("ё", "е")
+        has_eds = bool(
+            any(pg.get("has_pdf_sig") for pg in pages)
+            or (meta.get("has_pdf_sig") and match_mode == "file")
+            or re.search(
+                r"документ\s+подписан\s+(?:усиленной\s+)?(?:квалифицированной\s+)?электронной\s+подписью"
+                r"|подписано\s+(?:усиленной\s+)?(?:квалифицированной\s+)?электронной\s+подписью"
+                r"|(?:усиленн[а-я]+\s+)?квалифицированн[а-я]+\s+электронн[а-я]+\s+подпис[а-я]+"
+                r"|сертификат\s*(?:эцп|эп|электронной\s+подписи)?\s*[:№#]?\s*[0-9a-fа-я]{8,}[\s\S]{0,200}?(?:владелец|действителен)",
+                low_e,
+            )
+        )
+        has_no_vat = bool(re.search(
+            r"без\s+ндс|ндс\s+не\s+облагается|(?:^|[^а-яa-z0-9])усн(?:$|[^а-яa-z0-9])"
+            r"|упрощенн[а-я]+\s+систем[а-я]+\s+налогообложен|не\s+является\s+плательщиком\s+ндс",
+            low_e,
+        ))
+        has_deliv_pos = bool(re.search(
+            r"(?<!без\s)доставк[а-я]*(?:\s+на\s+объект|\s+до\s+объект[а-я]*|\s+до\s+склад[а-я]*)?\s+(?:включ|учтен|бесплатн|за\s+счет\s+поставщик)"
+            r"|(?<!без\s)(?<!возможна\s)с\s+доставк[а-я]*\s+(?:до|на)\s+объект"
+            r"|(?<!без\s)с\s+учет[а-я]*\s+доставк",
+            low_e,
+        ))
+        has_deliv_neg = bool(re.search(
+            r"доставк[а-я]*[^\n.;]{0,65}(?:за\s+счет\s+(?:покупател|заказчик)|силами\s+(?:покупател|заказчик)|оплачивается\s+отдельно|не\s+включ|не\s+входит\s+в\s+(?:цен|стоимост))",
+            low_e,
+        ))
         return {
             "found": True,
             "matched_pdf": pdf_key,
@@ -589,16 +649,13 @@ class PdfMatcher:
             "extractor": extractor,
             "encoding_issue": any(pg.get("encoding_issue") for pg in pages),
             "blue_px_max": max((pg.get("blue_px", 0) for pg in pages), default=0),
+            "has_eds": has_eds,
+            "has_no_vat": has_no_vat,
             "has_fio": has_fio,
             "has_position": has_position,
-            "has_delivery_incl": bool(re.search(
-                r"(?<!без\s)доставк[а-яё]*(?:\s+на\s+объект|\s+до\s+объект[а-яё]*|\s+до\s+склад[а-яё]*)?\s+(?:включ|учтен|бесплатн)"
-                r"|(?<!без\s)(?:с\s+)?доставк[а-яё]*\s+(?:до|на)\s+объект(?!\s*(?:не\s+включ|оплачивается\s+отдельно))"
-                r"|(?<!без\s)с\s+учет[а-яё]*\s+доставк",
-                low,
-            )),
-            "has_pickup": bool(re.search(r"самовывоз|франко-склад|со\s+склада|без\s+учет[а-я]*\s+доставк", low)),
-            "has_fx": bool(re.search(r"\b(usd|eur|евро|доллар|у\.е\.)\b", low)),
+            "has_delivery_incl": has_deliv_pos and not has_deliv_neg,
+            "has_pickup": bool(re.search(r"самовывоз|франко-склад|со\s+склада|без\s+учет[а-я]*\s+доставк", low_e)),
+            "has_fx": bool(re.search(r"\b(usd|eur|евро|доллар|у\.е\.)\b", low_e)),
         }
 
     def _disambiguate_candidates(self, cands, inn, doc_date, supplier_tokens):
@@ -849,42 +906,170 @@ class PdfMatcher:
         return res
 
 
-def discover_unique_kacs(kac_dir):
-    """Find KAC .xlsx files recursively (or accept a single .xlsx path); pick latest if duplicated."""
+def _extract_path_rev_date(rel_path):
+    """Extract latest chronological date (YYYY, MM, DD) from folder/file path if present."""
+    s = str(rel_path or "")
+    dates = []
+    for m in re.finditer(r"(?<!\d)(\d{2})[._-](\d{2})[._-](20\d{2})(?!\d)", s):
+        d, mo, y = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        if 1 <= mo <= 12 and 1 <= d <= 31:
+            dates.append((y, mo, d))
+    for m in re.finditer(r"(?<!\d)(20\d{2})[._-](\d{2})[._-](\d{2})(?!\d)", s):
+        y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        if 1 <= mo <= 12 and 1 <= d <= 31:
+            dates.append((y, mo, d))
+    return max(dates) if dates else (0, 0, 0)
+
+
+def _kac_content_codes(full_path):
+    """Collect TC codes and section headers for distinguishing revision duplicates vs different sections."""
+    codes = set()
+    headers = set()
+    try:
+        wb = openpyxl.load_workbook(full_path, data_only=True, read_only=True)
+        for ws_name in wb.sheetnames:
+            ws = wb[ws_name]
+            if getattr(ws, "sheet_state", "visible") != "visible":
+                continue
+            for r_idx, row in enumerate(ws.iter_rows(values_only=True), 1):
+                c1 = norm_text(row[0]) if len(row) > 0 and row[0] is not None else ""
+                c2 = norm_text(row[1]) if len(row) > 1 and row[1] is not None else ""
+                if r_idx <= 15 and c1:
+                    headers.add(norm_key(c1)[:60])
+                if c2.startswith("ТЦ"):
+                    codes.add(c2)
+        wb.close()
+    except Exception:
+        pass
+    return codes, headers
+
+
+def _lsr_content_identity(rel_path, full_path):
+    """Extract estimate identity (lsr_num, obj_name, osnovanie) so distinct sections sharing a basename aren't dropped."""
+    lsr_num, obj_name, osnovanie = "", "", ""
+    first_tc = ""
+    try:
+        wb = openpyxl.load_workbook(full_path, data_only=True, read_only=True)
+        for ws_name in wb.sheetnames:
+            ws = wb[ws_name]
+            if getattr(ws, "sheet_state", "visible") != "visible":
+                continue
+            for r_idx, row in enumerate(ws.iter_rows(values_only=True), 1):
+                c1 = norm_text(row[0]) if len(row) > 0 and row[0] is not None else ""
+                c2 = norm_text(row[1]) if len(row) > 1 and row[1] is not None else ""
+                if r_idx <= 40:
+                    if "ЛОКАЛЬНЫЙ СМЕТНЫЙ РАСЧЕТ" in c1 and not lsr_num:
+                        m = re.search(r"№\s*([0-9-]+)", c1)
+                        lsr_num = m.group(1) if m else c1
+                    if r_idx == 16 and c1 and not obj_name:
+                        obj_name = c1
+                    if c1 == "Основание" and c2 and not osnovanie:
+                        osnovanie = c2
+                if c2.startswith("ТЦ") and not first_tc:
+                    first_tc = c2
+                    break
+            if lsr_num or osnovanie or first_tc:
+                break
+        wb.close()
+    except Exception:
+        pass
+    if lsr_num or obj_name or osnovanie:
+        return (norm_key(lsr_num), norm_key(obj_name), norm_key(osnovanie))
+    if first_tc:
+        return ("tc", first_tc)
+    # Empty/unlabeled sheets in distinct non-dated folders stay distinct
+    if _extract_path_rev_date(rel_path) != (0, 0, 0):
+        return ("dated_rev",)
+    return ("rel", norm_key(os.path.dirname(rel_path)))
+
+
+def discover_unique_kacs(kac_dir, return_excluded=False):
+    """Find KAC .xlsx files recursively; deduplicate ONLY true revision copies, keeping distinct section folders."""
     if os.path.isfile(kac_dir):
         fn = os.path.basename(kac_dir)
-        return [(fn, fn, kac_dir)]
+        res = [(fn, fn, kac_dir)]
+        return (res, []) if return_excluded else res
     by_name = defaultdict(list)
     for root, dirs, files in os.walk(kac_dir):
         dirs.sort()
         for fn in sorted(files):
             if fn.endswith(".xlsx") and not fn.startswith("~$"):
                 full = os.path.join(root, fn)
-                rel = os.path.relpath(full, kac_dir)
-                by_name[fn].append((os.path.getmtime(full), rel, full))
-    selected = []
-    for fn, entries in sorted(by_name.items()):
-        entries.sort(key=lambda x: (x[0], x[1]))
-        selected.append((entries[-1][1], fn, entries[-1][2]))
-    return selected
-
-
-def discover_unique_lsrs(lsr_dir):
-    """Find all LSR .xlsx files; if duplicates by basename exist across folders, pick the latest by mtime/folder order."""
-    by_name = defaultdict(list)
-    for root, _, files in os.walk(lsr_dir):
-        for fn in sorted(files):
-            if fn.endswith(".xlsx") and not fn.startswith("~$"):
-                full = os.path.join(root, fn)
-                rel = os.path.relpath(full, lsr_dir)
+                rel = os.path.relpath(full, kac_dir).replace("\\", "/")
                 by_name[fn].append((os.path.getmtime(full), rel, full))
     selected = []
     excluded_dups = []
     for fn, entries in sorted(by_name.items()):
-        entries.sort(key=lambda x: (x[0], x[1]))
-        selected.append((entries[-1][1], fn, entries[-1][2]))
-        for old in entries[:-1]:
-            excluded_dups.append((fn, old[1], entries[-1][1]))
+        if len(entries) == 1:
+            selected.append((entries[0][1], fn, entries[0][2]))
+            continue
+        # Cluster entries that represent revisions of the SAME KAC table
+        infos = [(e, *_kac_content_codes(e[2])) for e in entries]
+        clusters = []  # list of lists of (entry, codes, headers)
+        for item in infos:
+            e_cur, codes_cur, hdrs_cur = item
+            placed = False
+            for cl in clusters:
+                e_rep, codes_rep, hdrs_rep = cl[0]
+                same_kac = False
+                if codes_cur and codes_rep:
+                    overlap = len(codes_cur & codes_rep) / max(1, min(len(codes_cur), len(codes_rep)))
+                    if overlap >= 0.30:
+                        same_kac = True
+                elif not codes_cur and not codes_rep:
+                    # Only merge empty/code-less KACs if they sit in dated revision folders
+                    if _extract_path_rev_date(e_cur[1]) != (0, 0, 0) and _extract_path_rev_date(e_rep[1]) != (0, 0, 0):
+                        if hdrs_cur == hdrs_rep:
+                            same_kac = True
+                if same_kac:
+                    cl.append(item)
+                    placed = True
+                    break
+            if not placed:
+                clusters.append([item])
+        multi_clusters = len(clusters) > 1
+        for cl in clusters:
+            cl_entries = [x[0] for x in cl]
+            cl_entries.sort(key=lambda x: (_extract_path_rev_date(x[1]), x[0], x[1]))
+            win_rel, win_full = cl_entries[-1][1], cl_entries[-1][2]
+            disp_fn = win_rel if multi_clusters else fn
+            selected.append((win_rel, disp_fn, win_full))
+            for old in cl_entries[:-1]:
+                excluded_dups.append((fn, old[1], win_rel))
+    return (selected, excluded_dups) if return_excluded else selected
+
+
+def discover_unique_lsrs(lsr_dir):
+    """Find all LSR .xlsx files; deduplicate only true revisions of the same estimate, preserving distinct sections."""
+    if os.path.isfile(lsr_dir):
+        fn = os.path.basename(lsr_dir)
+        return [(fn, fn, lsr_dir)], []
+    by_name = defaultdict(list)
+    for root, dirs, files in os.walk(lsr_dir):
+        dirs.sort()
+        for fn in sorted(files):
+            if fn.endswith(".xlsx") and not fn.startswith("~$"):
+                full = os.path.join(root, fn)
+                rel = os.path.relpath(full, lsr_dir).replace("\\", "/")
+                by_name[fn].append((os.path.getmtime(full), rel, full))
+    selected = []
+    excluded_dups = []
+    for fn, entries in sorted(by_name.items()):
+        if len(entries) == 1:
+            selected.append((entries[0][1], fn, entries[0][2]))
+            continue
+        by_ident = defaultdict(list)
+        for e in entries:
+            ident = _lsr_content_identity(e[1], e[2])
+            by_ident[ident].append(e)
+        multi_ident = len(by_ident) > 1
+        for _ident, grp_entries in sorted(by_ident.items(), key=lambda kv: kv[1][0][1]):
+            grp_entries.sort(key=lambda x: (_extract_path_rev_date(x[1]), x[0], x[1]))
+            win_rel, win_full = grp_entries[-1][1], grp_entries[-1][2]
+            disp_fn = win_rel if multi_ident else fn
+            selected.append((win_rel, disp_fn, win_full))
+            for old in grp_entries[:-1]:
+                excluded_dups.append((fn, old[1], win_rel))
     return selected, excluded_dups
 
 
@@ -918,16 +1103,36 @@ def main():
     p.add_argument("--out", required=True, help="Output .xlsx path")
     args = p.parse_args()
 
-    audit_dt = datetime.strptime(args.audit_date, "%Y-%m-%d")
+    try:
+        audit_dt = datetime.strptime(args.audit_date, "%Y-%m-%d")
+    except ValueError:
+        print(f"[ERROR] Некорректный формат --audit-date '{args.audit_date}' (ожидается YYYY-MM-DD)", file=sys.stderr)
+        sys.exit(2)
     six_months_ago = subtract_calendar_months(audit_dt, 6)
-    q_end_dt = datetime.strptime(args.q_end, "%Y-%m-%d") if args.q_end else None
+    try:
+        q_end_dt = datetime.strptime(args.q_end, "%Y-%m-%d") if args.q_end else None
+    except ValueError:
+        print(f"[ERROR] Некорректный формат --q-end '{args.q_end}' (ожидается YYYY-MM-DD)", file=sys.stderr)
+        sys.exit(2)
     local_tokens = [t.strip().lower() for t in args.local_regions.split(",") if t.strip()]
 
-    # Load optional PDF index
+    for flag_lbl, path_val in (("--lsr-dir", args.lsr_dir), ("--kac-dir", args.kac_dir)):
+        if not os.path.exists(path_val):
+            print(f"[ERROR] Путь {flag_lbl} не найден: {path_val}", file=sys.stderr)
+            sys.exit(2)
+
+    # Load optional PDF index (fail explicitly if a path was passed but does not exist!)
     pdf_idx = {}
-    if args.pdf_index and os.path.exists(args.pdf_index):
-        with open(args.pdf_index, encoding="utf-8") as f:
-            pdf_idx = json.load(f)
+    if args.pdf_index:
+        if not os.path.exists(args.pdf_index):
+            print(f"[ERROR] Файл --pdf-index не найден: {args.pdf_index}", file=sys.stderr)
+            sys.exit(2)
+        try:
+            with open(args.pdf_index, encoding="utf-8") as f:
+                pdf_idx = json.load(f)
+        except Exception as exc:
+            print(f"[ERROR] Не удалось прочитать JSON --pdf-index ({args.pdf_index}): {exc}", file=sys.stderr)
+            sys.exit(2)
 
     pdf_matcher = PdfMatcher(pdf_idx)
 
@@ -937,10 +1142,10 @@ def main():
         )
 
     # Effective market scope: require explicit scope when --strict-coverage/--strict-market is given without file (W21)
-    has_market_file = bool(args.market_json and os.path.exists(args.market_json))
-    if args.market_json and not has_market_file and (args.strict_coverage or args.strict_market):
+    if args.market_json and not os.path.exists(args.market_json):
         print(f"[market-validator] [ERROR] Файл --market-json не найден: {args.market_json}", file=sys.stderr)
         sys.exit(2)
+    has_market_file = bool(args.market_json)
     if (args.strict_coverage or args.strict_market) and not args.market_scope and not has_market_file:
         print(
             "[market-validator] [ERROR] Указан --strict-coverage/--strict-market без --market-scope и --market-json. "
@@ -953,8 +1158,12 @@ def main():
     minor_note = f"Вне отсечки Парето (мелкие комплектующие <{min_sum_k} тыс. руб., оставлено без заливки)"
     mj_raw = {}
     if market_scope != "none" and has_market_file:
-        with open(args.market_json, encoding="utf-8") as f:
-            mj_raw = json.load(f)
+        try:
+            with open(args.market_json, encoding="utf-8") as f:
+                mj_raw = json.load(f)
+        except Exception as exc:
+            print(f"[market-validator] [ERROR] Не удалось прочитать JSON --market-json ({args.market_json}): {exc}", file=sys.stderr)
+            sys.exit(2)
         if isinstance(mj_raw, dict) and "minor_note" in mj_raw:
             minor_note = mj_raw["minor_note"]
 
@@ -966,7 +1175,8 @@ def main():
     kac_sheets_inventory = []
     detected_quarter = ""
 
-    for _rel_kac, fn, full_kac_path in discover_unique_kacs(args.kac_dir):
+    kac_discovered, excluded_kac_dups = discover_unique_kacs(args.kac_dir, return_excluded=True)
+    for _rel_kac, fn, full_kac_path in kac_discovered:
         kac_files_seen.append(fn)
         pdf_f = detect_pdf_for_kac(fn, pdf_idx)
         wb_v = openpyxl.load_workbook(full_kac_path, data_only=True, read_only=True)
@@ -996,7 +1206,7 @@ def main():
 
                 # Check uncached formulas on numeric KAC cells (W05)
                 kac_uncached = []
-                for col_i, col_lbl in ((6, "G"), (7, "H"), (11, "L"), (13, "N"), (15, "P"), (18, "S"), (19, "T")):
+                for col_i, col_lbl in ((6, "G"), (7, "H"), (10, "K"), (11, "L"), (13, "N"), (15, "P"), (18, "S"), (19, "T")):
                     v_cell = row[col_i] if len(row) > col_i else None
                     f_cell = frow[col_i] if len(frow) > col_i else None
                     if v_cell is None and isinstance(f_cell, str) and f_cell.strip().startswith("="):
@@ -1007,8 +1217,21 @@ def main():
                 inn = norm_text(row[23]) if len(row) > 23 and row[23] is not None else (parts[3] if len(parts) > 3 else "")
                 p_vat = _parse_cell_float(row[6]) if len(row) > 6 else None
                 p_novat = _parse_cell_float(row[7]) if len(row) > 7 else None
-                if p_vat and p_novat and p_novat > 0:
+                # Only sample VAT-bearing rows (>3%) so USN rows (p_vat == p_novat) never zero out project VAT
+                if p_vat and p_novat and p_novat > 0 and p_vat > p_novat * 1.03:
                     vat_samples[round(p_vat / p_novat - 1, 2)] += 1
+                k_raw = row[10] if len(row) > 10 else None
+                k_parsed = _parse_cell_float(k_raw)
+                k_conv_num = k_parsed if (k_parsed is not None and k_parsed > 0) else None
+                row_txt_joined = " ".join(
+                    str(cell_v).lower().replace("ё", "е")
+                    for cell_v in row[:33]
+                    if isinstance(cell_v, str)
+                )
+                has_no_vat_mark = bool(re.search(
+                    r"без\s+ндс|ндс\s+не\s+облагается|(?:^|[^а-яa-z0-9])усн(?:$|[^а-яa-z0-9])",
+                    row_txt_joined,
+                ))
                 gk = (fn, ws_name, cur_sec, base_num)
                 rec = {
                     "kac_file": fn,
@@ -1027,7 +1250,9 @@ def main():
                     "p_novat_doc": p_novat,
                     "p_unit": _parse_cell_float(row[11]) if len(row) > 11 else None,
                     "date_col": norm_text(row[8]) if len(row) > 8 else "",
-                    "k_conv": row[10] if len(row) > 10 else None,
+                    "k_conv": k_raw,
+                    "k_conv_num": k_conv_num,
+                    "has_no_vat_mark": has_no_vat_mark,
                     "deliv_rub": _parse_cell_float(row[13]) if len(row) > 13 and _parse_cell_float(row[13]) is not None else 0.0,
                     "zsr_pct": _parse_cell_float(row[14]) if len(row) > 14 and _parse_cell_float(row[14]) is not None else 0.0,
                     "zsr_rub": _parse_cell_float(row[15]) if len(row) > 15 and _parse_cell_float(row[15]) is not None else 0.0,
@@ -1127,7 +1352,7 @@ def main():
                 pos_num = c1
                 name = norm_text(row[2]) if len(row) > 2 and row[2] is not None else ""
                 unit = norm_text(row[7]) if len(row) > 7 and row[7] is not None else ""
-                unit_clean = unit.rstrip(".") if unit in ("шт.", "компл.", "м.", "кг.") else unit
+                unit_clean = normalize_unit(unit) or unit
 
                 # Detect uncached Excel formulas on numeric LSR cells (W05)
                 lsr_uncached = []
@@ -1167,9 +1392,31 @@ def main():
                     parts = c2.split("_")
                     inn = parts[3] if len(parts) > 3 else ""
                     nk = norm_key(name)
+                    # Pass 2a: exact name_pd + matching price (preferring matching unit)
                     for cand in kac_all:
                         if cand["smet_price"] is not None and up_val is not None and abs(cand["smet_price"] - unit_price) < 0.05:
-                            if norm_key(cand["name_pd"]) == nk or (inn and cand["inn"] == inn):
+                            if norm_key(cand["name_pd"]) == nk and (
+                                not unit_clean or not cand["unit_pd"] or normalize_unit(unit_clean) == normalize_unit(cand["unit_pd"])
+                            ):
+                                kac = cand
+                                break
+                    if not kac:
+                        for cand in kac_all:
+                            if cand["smet_price"] is not None and up_val is not None and abs(cand["smet_price"] - unit_price) < 0.05:
+                                if norm_key(cand["name_pd"]) == nk:
+                                    kac = cand
+                                    break
+                    # Pass 2b: INN + matching price ONLY when name and unit are not incompatible (H-2)
+                    if not kac and inn:
+                        for cand in kac_all:
+                            if (
+                                cand["inn"] == inn
+                                and cand["smet_price"] is not None
+                                and up_val is not None
+                                and abs(cand["smet_price"] - unit_price) < 0.05
+                                and not _names_seem_incompatible(name, cand["name_pd"])
+                                and (not unit_clean or not cand["unit_pd"] or normalize_unit(unit_clean) == normalize_unit(cand["unit_pd"]))
+                            ):
                                 kac = cand
                                 break
                     if not kac and inn and inn in kac_by_inn:
@@ -1242,25 +1489,19 @@ def main():
             code=kac["code"],
         )
 
-        # ЧЛ-1: Вид документа
-        m_dt = re.search(r"\[([^\[\]]+)\]", doc_file)
-        raw_dtype = m_dt.group(1).split("№")[0].strip() if m_dt else ""
-        if raw_dtype in ("КП", "Коммерческое предложение"):
-            ch1 = "Да (КП)"
-        elif raw_dtype == "Прейскурант":
-            ch1 = "Да (Прейскурант)"
-        elif raw_dtype == "Счет":
-            ch1 = "Замечание (Счет - проверить оферту)"
+        # ЧЛ-1: Вид документа (с квадратными скобками или без них)
+        dt_lvl, ch1 = classify_doc_type(doc_file)
+        is_pricelist = (ch1 == "Да (Прейскурант)")
+        if dt_lvl == "warn":
             ch_levels["ch1"] = "warn"
-            issues.append("[п.1 Вид документа] Приложен Счет вместо КП/прайс-листа.")
-            recs.append("[Сметчик] Подтвердить статус счета-оферты либо запросить у поставщика КП.")
-        else:
-            ch1 = f"Замечание ({raw_dtype or 'вид не указан'})"
-            ch_levels["ch1"] = "warn"
-            issues.append("[п.1 Вид документа] Не определен вид обосновывающего документа.")
-            recs.append("[Сметчик] Указать вид документа (КП / прейскурант) в ст. 32 КАЦ по п. 14 421/пр.")
+            if "Счет" in ch1:
+                issues.append("[п.1 Вид документа] Приложен Счет вместо КП/прайс-листа.")
+                recs.append("[Сметчик] Подтвердить статус счета-оферты либо запросить у поставщика КП.")
+            else:
+                issues.append("[п.1 Вид документа] Не определен вид обосновывающего документа.")
+                recs.append("[Сметчик] Указать вид документа (КП / прейскурант) в ст. 32 КАЦ по п. 14 421/пр.")
 
-        # ЧЛ-2: Заверение
+        # ЧЛ-2: Заверение (печать/подпись, ЭЦП или прейскурант)
         if not pdf_idx:
             ch2 = "Требует виз. проверки (PDF не индексированы)"
             ch_levels["ch2"] = "warn"
@@ -1289,7 +1530,9 @@ def main():
                 recs.append("[Сметчик] Приложить скан подписанного КП в сборник или папку PDF.")
         elif pdf_info["blue_px_max"] >= 350:
             ch2 = f"Да (признак печати/подписи в PDF, {pdf_info['pages_str']})"
-        elif raw_dtype == "Прейскурант":
+        elif pdf_info.get("has_eds"):
+            ch2 = f"Да (признак ЭЦП в PDF, {pdf_info['pages_str']})"
+        elif is_pricelist:
             ch2 = f"Замечание (прайс-лист без печати, {pdf_info['pages_str']})"
             ch_levels["ch2"] = "warn"
             issues.append(f"[п.1 Заверение] Прейскурант ({pdf_info['pages_str']}) без печати (проверить URL и дату).")
@@ -1357,15 +1600,17 @@ def main():
             recs.append("[Сметчик] Указать дату составления документа в гр. 9 КАЦ и шифре ТЦ.")
 
         # ЧЛ-4: Текущая цена + проверка невычисленных формул Excel (W05)
+        u_lsr = normalize_unit(rr["unit"])
         u_pd = normalize_unit(kac["unit_pd"])
         u_doc = normalize_unit(kac["unit_doc"])
+        k_num = kac.get("k_conv_num")
         all_uncached = list(rr["lsr_uncached"]) + list(kac.get("uncached_formulas") or [])
         if all_uncached:
             ch4 = f"Критично (невычисленная формула: {', '.join(all_uncached[:2])})"
             ch_levels["ch4"] = "crit"
             issues.append(f"[п.1 Цена/Формулы] Невычисленные формулы Excel ({lsr_addr}): {', '.join(all_uncached)}.")
             recs.append("[Сметчик] Пересохранить исходные файлы ЛСР/КАЦ в Excel с пересчетом формул.")
-        elif u_pd != u_doc and kac["k_conv"] in (None, "", 0) and lsr_price > 10000:
+        elif u_pd != u_doc and k_num is None and lsr_price > 10000:
             ch4 = f"Критично (аномальная цена {lsr_price:,.0f} руб./{kac['unit_pd']})"
             ch_levels["ch4"] = "crit"
             issues.append(f"[п.1/п.2 Цена] Аномальная цена {lsr_price:,.2f} руб./{kac['unit_pd']} при несовпадении ед. изм.")
@@ -1378,20 +1623,35 @@ def main():
         else:
             ch4 = "Да (текущая, руб.)"
 
-        # ЧЛ-5: Соответствие проекту, ед. изм. и сопоставимость наименования (W04)
+        # ЧЛ-5: Соответствие проекту, ед. изм. (ЛСР↔КАЦ и КАЦ↔КП) и сопоставимость наименования (W04, H-1, H-2)
+        lsr_kac_name_incompat = _names_seem_incompatible(rr["name"], kac["name_pd"])
         name_incompat = _names_seem_incompatible(kac["name_pd"], kac["name_doc"])
-        if u_pd != u_doc and kac["k_conv"] in (None, "", 0):
-            ch5 = f"Нет (ПД '{kac['unit_pd']}' != док '{kac['unit_doc']}', нет коэф.)"
+        if u_lsr and u_pd and u_lsr != u_pd:
+            ch5 = f"Нет (ЛСР '{rr['unit']}' != КАЦ '{kac['unit_pd']}')"
             ch_levels["ch5"] = "crit"
-            issues.append(f"[п.2 Ед. изм.] Несовпадение ед. изм. ПД ('{kac['unit_pd']}') и КП ('{kac['unit_doc']}') без коэффициента.")
-            recs.append("[Сметчик] Заполнить гр. 11 КАЦ (коэффициент пересчета) и пересчитать сметную цену.")
+            issues.append(f"[п.2 Ед. изм. ЛСР↔КАЦ] Ед. изм. в ЛСР ('{rr['unit']}') не совпадает с гр. 5 КАЦ ('{kac['unit_pd']}').")
+            recs.append("[Сметчик] Привести единицу измерения и объем позиции в ЛСР в соответствие с гр. 5 и гр. 20 КАЦ.")
+        elif lsr_kac_name_incompat:
+            ch5 = f"Нет (ЛСР '{rr['name'][:25]}' != КАЦ '{kac['name_pd'][:25]}')"
+            ch_levels["ch5"] = "crit"
+            issues.append(f"[п.2 Ресурс ЛСР↔КАЦ] Наименование в ЛСР ('{rr['name'][:45]}') не соответствует позиции КАЦ ('{kac['name_pd'][:45]}').")
+            recs.append("[Сметчик] Исправить привязку шифра ТЦ в ЛСР: шифр указывает на иной ресурс в КАЦ.")
+        elif u_pd != u_doc and k_num is None:
+            if kac["k_conv"] not in (None, "", 0, 0.0):
+                ch5 = f"Нет (некорректный коэф. гр. 11 '{kac['k_conv']}')"
+                issues.append(f"[п.2 Ед. изм.] Некорректный коэффициент пересчета '{kac['k_conv']}' в гр. 11 КАЦ.")
+            else:
+                ch5 = f"Нет (ПД '{kac['unit_pd']}' != док '{kac['unit_doc']}', нет коэф.)"
+                issues.append(f"[п.2 Ед. изм.] Несовпадение ед. изм. ПД ('{kac['unit_pd']}') и КП ('{kac['unit_doc']}') без коэффициента.")
+            ch_levels["ch5"] = "crit"
+            recs.append("[Сметчик] Заполнить положительный числовой коэффициент пересчета в гр. 11 КАЦ и пересчитать сметную цену.")
         elif name_incompat:
             ch5 = f"Замечание (наименование в КП '{kac['name_doc'][:35]}' не совпадает с ПД)"
             ch_levels["ch5"] = "warn"
             issues.append(f"[п.2 Сопоставимость] Наименование в ПД ('{kac['name_pd'][:45]}') не пересекается с КП ('{kac['name_doc'][:45]}').")
             recs.append("[Проектировщик] Подтвердить техническую сопоставимость ресурса ПД и обосновывающего документа в гр. 3–4 КАЦ.")
         elif u_pd != u_doc:
-            ch5 = f"Да (пересчет '{kac['unit_doc']}'->'{kac['unit_pd']}', к={kac['k_conv']})"
+            ch5 = f"Да (пересчет '{kac['unit_doc']}'->'{kac['unit_pd']}', к={k_num:g})"
         else:
             ch5 = "Да"
 
@@ -1434,22 +1694,28 @@ def main():
             issues.append("[п.3 Регион] Не указан город склада поставщика.")
             recs.append("[Сметчик] Указать населенный пункт склада в гр. 26 КАЦ.")
 
-        # ЧЛ-8: Допзатраты (учитывать deliv_rub > 0 для ВСЕХ поставщиков, W08!)
+        # ЧЛ-8: Допзатраты (учитывать deliv_rub > 0 для ВСЕХ поставщиков, W08, и УСН M-1)
+        is_usn_confirmed = bool(
+            kac["p_vat"] and kac["p_novat_doc"]
+            and abs(kac["p_vat"] - kac["p_novat_doc"]) <= max(0.05, kac["p_novat_doc"] * 0.001)
+            and ((pdf_info["found"] and pdf_info.get("has_no_vat")) or kac.get("has_no_vat_mark"))
+        )
+        vat_ch8_lbl = "без НДС/УСН" if is_usn_confirmed else f"НДС {vat_pct_label}%"
         if kac["deliv_rub"] > 0:
-            ch8 = f"Да (НДС {vat_pct_label}%, ЗСР {kac['zsr_pct']:g}%; доставка {kac['deliv_rub']:,.2f} руб. учтена в КАЦ)"
+            ch8 = f"Да ({vat_ch8_lbl}, ЗСР {kac['zsr_pct']:g}%; доставка {kac['deliv_rub']:,.2f} руб. учтена в КАЦ)"
         elif not is_local:
             if pdf_info["found"] and pdf_info["has_delivery_incl"]:
-                ch8 = f"Да (НДС {vat_pct_label}%, ЗСР {kac['zsr_pct']:g}%; доставка включена по КП)"
+                ch8 = f"Да ({vat_ch8_lbl}, ЗСР {kac['zsr_pct']:g}%; доставка включена по КП)"
             else:
-                ch8 = f"Нет (НДС {vat_pct_label}%, ЗСР {kac['zsr_pct']:g}%, но доставка = 0 для {city or 'не указан'})"
+                ch8 = f"Нет ({vat_ch8_lbl}, ЗСР {kac['zsr_pct']:g}%, но доставка = 0 для {city or 'не указан'})"
                 ch_levels["ch8"] = "crit"
                 issues.append(f"[п.3 Допзатраты] Для иногороднего поставщика ({city or 'не указан'}) доставка в КАЦ = 0 руб.")
                 recs.append("[Сметчик] Учесть доставку в гр. 13-14 КАЦ либо подтвердить включение в цену КП.")
         else:
             if pdf_info["found"] and pdf_info["has_delivery_incl"]:
-                ch8 = f"Да (НДС {vat_pct_label}%, ЗСР {kac['zsr_pct']:g}%; доставка включена по КП)"
+                ch8 = f"Да ({vat_ch8_lbl}, ЗСР {kac['zsr_pct']:g}%; доставка включена по КП)"
             else:
-                ch8 = f"Частично (НДС {vat_pct_label}%, ЗСР {kac['zsr_pct']:g}%; доставка/шефмонтаж = 0)"
+                ch8 = f"Частично ({vat_ch8_lbl}, ЗСР {kac['zsr_pct']:g}%; доставка/шефмонтаж = 0)"
                 ch_levels["ch8"] = "warn"
                 issues.append("[п.3 Допзатраты] Доставка и шефмонтаж в КАЦ = 0 руб. (подтвердить включение).")
                 recs.append("[Сметчик] Подтвердить включение доставки/шефмонтажа в цену КП либо учесть в гр. 13-14 КАЦ.")
@@ -1489,8 +1755,24 @@ def main():
             issues.append(f"[п.2 Кол-во КП] Представлено {n_valid} валидных КП от поставщика вместо 3 по п. 14 421/пр.")
             recs.append("[Сметчик] Дополнить КАЦ до 3 предложений от разных поставщиков.")
 
-        # 421/пр-10: Мин. цена, очистка НДС, арифметика КАЦ, сверка цены ЛСР↔КАЦ и арифметика ЛСР (W01, W02, W03, W05)
-        valid_p = [x["smet_price"] for x in grp if x["smet_price"] is not None and x["smet_price"] > 0]
+        # 421/пр-10: Мин. цена (вкл. альтернативы с пустой гр.20), мост гр.8->11->12, ЗСР гр.15->16, НДС/УСН, ЛСР↔КАЦ
+        def _alt_comparable_price(x):
+            if x["smet_price"] is not None and x["smet_price"] > 0:
+                return x["smet_price"]
+            extras = x["deliv_rub"] + x["zsr_rub"] + x["extra_rub"]
+            if x["p_unit"] is not None and x["p_unit"] > 0:
+                return round(x["p_unit"] + extras, 2)
+            x_upd = normalize_unit(x["unit_pd"])
+            x_udoc = normalize_unit(x["unit_doc"])
+            same_u = (not x_udoc) or (x_upd == x_udoc)
+            if x["p_novat_doc"] is not None and x["p_novat_doc"] > 0 and same_u:
+                return round(x["p_novat_doc"] + extras, 2)
+            if x["p_vat"] is not None and x["p_vat"] > 0 and same_u:
+                return round(x["p_vat"] / vat_mult + extras, 2)
+            return None
+
+        alt_pool = valid_alts if valid_alts else grp
+        valid_p = [ep for ep in (_alt_comparable_price(x) for x in alt_pool) if ep is not None and ep > 0]
         min_p = min(valid_p) if valid_p else kac["smet_price"]
         abad = []
         if all_uncached:
@@ -1506,8 +1788,35 @@ def main():
         if kac["smet_price"] is not None and min_p is not None and kac["smet_price"] > min_p + 0.01:
             abad.append(f"выбрана не мин. цена ({kac['smet_price']:.2f} > {min_p:.2f})")
         if kac["p_vat"] and kac["p_novat_doc"]:
-            if abs(kac["p_vat"] / vat_mult - kac["p_novat_doc"]) > max(0.05, kac["p_novat_doc"] * 0.001):
+            if abs(kac["p_vat"] - kac["p_novat_doc"]) <= max(0.05, kac["p_novat_doc"] * 0.001):
+                if not is_usn_confirmed:
+                    abad.append(f"ошибка очистки от НДС {vat_pct_label}% (гр. 7 == гр. 8 без отметки без НДС/УСН)")
+            elif abs(kac["p_vat"] / vat_mult - kac["p_novat_doc"]) > max(0.05, kac["p_novat_doc"] * 0.001):
                 abad.append(f"ошибка очистки от НДС {vat_pct_label}%")
+        # Bridge col 8 (p_novat_doc) -> col 11 (k_conv) -> col 12 (p_unit) (H-1)
+        if u_pd != u_doc and k_num is None and kac["k_conv"] not in (None, "", 0, 0.0):
+            abad.append(f"нечисловой коэф. гр. 11 ('{kac['k_conv']}')")
+        if kac["p_novat_doc"] and kac["p_unit"]:
+            if k_num is not None and abs(k_num - 1.0) > 1e-6:
+                cand_mul = kac["p_novat_doc"] * k_num
+                cand_div = kac["p_novat_doc"] / k_num
+                tol_u = max(0.05, kac["p_unit"] * 0.005)
+                if min(abs(kac["p_unit"] - cand_mul), abs(kac["p_unit"] - cand_div)) > tol_u:
+                    abad.append(
+                        f"не применен коэф. гр. 11 ({k_num:g}): гр. 8 ({kac['p_novat_doc']:.2f}) -> гр. 12 ({kac['p_unit']:.2f})"
+                    )
+            elif u_pd == u_doc:
+                if abs(kac["p_novat_doc"] - kac["p_unit"]) > max(0.05, kac["p_novat_doc"] * 0.002):
+                    abad.append(f"расхождение цены без НДС в гр. 8 ({kac['p_novat_doc']:.2f}) и гр. 12 ({kac['p_unit']:.2f}) КАЦ")
+        # ZSR col 15 (%) -> col 16 (RUB) check (H-1)
+        if kac["zsr_pct"] > 0 and kac["p_unit"] is not None and kac["p_unit"] > 0:
+            z_rates = [kac["zsr_pct"] / 100.0]
+            if kac["zsr_pct"] < 0.25:
+                z_rates.append(kac["zsr_pct"])
+            z_bases = [kac["p_unit"] + kac["deliv_rub"], kac["p_unit"]]
+            z_cands = [b * rt for b in z_bases for rt in z_rates]
+            if min(abs(kac["zsr_rub"] - zc) for zc in z_cands) > max(0.10, kac["p_unit"] * 0.005):
+                abad.append(f"ошибка расчета ЗСР в гр. 15–16 КАЦ ({kac['zsr_pct']:g}% != {kac['zsr_rub']:.2f} руб.)")
         if kac["p_unit"] is not None and kac["smet_price"] is not None:
             if abs((kac["p_unit"] + kac["deliv_rub"] + kac["zsr_rub"] + kac["extra_rub"]) - kac["smet_price"]) > 0.05:
                 abad.append("расхождение сметной цены в КАЦ")
@@ -1520,7 +1829,10 @@ def main():
                 f"(разница {rr['lsr_arith_diff']:+.2f} руб.)"
             )
         if not abad:
-            ch10 = f"Да (мин. цена, НДС {vat_pct_label}% очищен, арифметика ЛСР/КАЦ верна)"
+            if is_usn_confirmed:
+                ch10 = "Да, без НДС/УСН (мин. цена, арифметика ЛСР/КАЦ верна)"
+            else:
+                ch10 = f"Да (мин. цена, НДС {vat_pct_label}% очищен, арифметика ЛСР/КАЦ верна)"
         else:
             ch10 = "Нет (" + "; ".join(abad) + ")"
             ch_levels["ch10"] = "crit"
@@ -1593,7 +1905,7 @@ def main():
     # 3.5. Aggregate & sort descending by total_no_vat (preserving ALL row audits in order-invariant merge!)
     agg = {}
     for r in raw_rows:
-        key = (norm_key(r["name"]), r["unit"], r["supplier"], round(r["unit_price_no_vat"], 2))
+        key = (norm_key(r["name"]), normalize_unit(r["unit"]), _norm_sup_key(r["supplier"]), round(r["unit_price_no_vat"], 2))
         if key not in agg:
             agg[key] = {
                 "name": r["name"], "supplier": r["supplier"], "status_label": r["status_label"],
@@ -1750,7 +2062,7 @@ def main():
 
     def ch_style(val, bold=False):
         s = str(val or "")
-        if s.startswith("✅") or s == "Да" or s.startswith("Да ("):
+        if s.startswith("✅") or s == "Да" or s.startswith(("Да (", "Да,")):
             return fl_green, (f_green if bold else f_green_r)
         if s.startswith("❌") or s.startswith(("Нет", "Критично", "Ошибка")):
             return fl_red, (f_red if bold else f_red_r)
@@ -1763,15 +2075,21 @@ def main():
             return fl_red, (f_red if bold else f_red_r)
         return fl_yellow, (f_yellow if bold else f_yellow_r)
 
+    def write_data_cell(ws, r, ci, val, is_formula=False):
+        """Write value to Excel cell; force string data_type on non-formula text starting with '=' (L-1)."""
+        c = ws.cell(r, ci, val)
+        if not is_formula and isinstance(val, str) and val.startswith("="):
+            c.data_type = "s"
+        return c
+
     def set_row_h(ws, r, widths, min_h=25, max_h=170):
         ml = 1
         for ci, w in widths.items():
-            v = ws.cell(r, ci).value
-            if v is None:
+            cell = ws.cell(r, ci)
+            v = cell.value
+            if v is None or cell.data_type == "f":
                 continue
             s = str(v)
-            if s.startswith("="):
-                continue
             eff = max(int((w - 2.5) * 0.84), 6)
             lines = sum(max(1, math.ceil(len(par) / eff)) for par in s.split("\n"))
             if lines > ml:
@@ -1930,7 +2248,7 @@ def main():
             au["status"], au["issues"], au["recs"], "; ".join(sorted(item["codes"]))
         ]
         for ci, val in enumerate(vals, 1):
-            c = ws1.cell(r, ci, val)
+            c = write_data_cell(ws1, r, ci, val, is_formula=(ci in (9, 10, 11, 13)))
             c.border = b_cell
             if ci in (8, 9, 12):
                 c.fill = pf
@@ -2044,7 +2362,7 @@ def main():
         z = fl_zebra if r % 2 == 1 else fl_none
         for ci, val in enumerate([idx, au["kac_ref"], "; ".join(sorted(item["sections"])), item["name"],
                                   round(item["total_no_vat"], 2), au["status"], au["issues"], au["recs"]], 1):
-            c = ws2.cell(r, ci, val); c.border = b_cell
+            c = write_data_cell(ws2, r, ci, val); c.border = b_cell
             if ci == 6:
                 fl, fn = ch_style(val, bold=True); c.fill, c.font = fl, fn
                 c.alignment = Alignment(horizontal="center", vertical="top", wrap_text=True)
@@ -2102,7 +2420,7 @@ def main():
                 f"=ROUND(J{r}*{vat_mult}, 2)", round(rr["total_no_vat"], 2),
                 f"=ROUND(L{r}*{vat_mult}, 2)", rr["code"], rr["lsr_file"]]
         for ci, val in enumerate(vals, 1):
-            c = ws3.cell(r, ci, val); c.fill, c.border = z, b_cell
+            c = write_data_cell(ws3, r, ci, val, is_formula=(ci in (11, 13))); c.fill, c.border = z, b_cell
             c.font = f_bold if ci in (12, 13) else f_data
             if ci in (1, 2, 4, 5, 8): c.alignment = Alignment(horizontal="center", vertical="top")
             elif ci == 9: c.number_format = "#,##0.###"; c.alignment = Alignment(horizontal="right", vertical="top")
@@ -2316,6 +2634,8 @@ def main():
     notes = []
     if excluded_dups:
         notes.append("Исключены дубли ЛСР (взяты актуальные версии): " + "; ".join(f"{fn} ({old} -> {new})" for fn, old, new in excluded_dups))
+    if excluded_kac_dups:
+        notes.append("Исключены дубли КАЦ (взяты актуальные версии): " + "; ".join(f"{fn} ({old} -> {new})" for fn, old, new in excluded_kac_dups))
     if unused_kac:
         notes.append("КАЦ без смет ЛСР (файлы целиком не привязаны): " + ", ".join(unused_kac))
     if unused_kac_groups:
@@ -2418,12 +2738,14 @@ def main():
             layer = f"Текст ({inf['extractor']})"
         else:
             layer = "Текстовый PDF"
+        if inf.get("has_eds") and inf.get("found"):
+            layer += " + ЭЦП"
         fio_s = "-" if not inf["found"] or inf["is_scan_only"] else ("Да" if inf["has_fio"] else ("Должность без ФИО" if inf.get("has_position") else "Нет"))
         deliv_s = "-" if not inf["found"] or inf["is_scan_only"] else ("Включена" if inf["has_delivery_incl"] else ("Самовывоз" if inf["has_pickup"] else "Не указана"))
         vals = [idx, pdf_f, doc_f, d["supplier"], d["city"], d["count"], round(d["sum_no_vat"], 2),
                 inf["pages_str"], layer, inf["blue_px_max"], fio_s, deliv_s, lbl]
         for ci, val in enumerate(vals, 1):
-            c = ws5.cell(r, ci, val); c.fill, c.border = fl, b_cell
+            c = write_data_cell(ws5, r, ci, val); c.fill, c.border = fl, b_cell
             c.font = fn_st if ci == 13 else (f_bold if ci == 7 else f_data)
             if ci == 7: c.number_format = "#,##0.00"; c.alignment = Alignment(horizontal="right", vertical="top")
             elif ci in (6, 10): c.number_format = "#,##0"; c.alignment = Alignment(horizontal="center", vertical="top")

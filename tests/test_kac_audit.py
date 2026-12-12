@@ -1130,6 +1130,162 @@ def test_workbook_audit_hardening_w01_w28():
     assert any("поз.9" in n for n in s4_notes), s4_notes
 
 
+def test_independent_audit_fixes_h1_to_l2():
+    """Regression suite for independent audit findings H-1..H-4, M-1..M-4, L-1..L-2."""
+    def _run_case(mutate_fn, extra_args=None):
+        with tempfile.TemporaryDirectory() as tmp:
+            lsr_dir, kac_dir, idx_file = _build_fixture_project(tmp)
+            lpath = Path(lsr_dir) / "ЛСР_ЭОМ.xlsx"
+            kpath = Path(kac_dir) / "sub_eom" / "Конъюнктурный_анализ_ЭОМ.xlsx"
+            wb_l = openpyxl.load_workbook(lpath)
+            wb_k = openpyxl.load_workbook(kpath)
+            ws_l, ws_k = wb_l.active, wb_k.active
+            ws_l.delete_rows(43, 3)
+            ws_k.delete_rows(18, 4)
+            pdf = json.loads(Path(idx_file).read_text(encoding="utf-8"))
+            mutate_fn(wb_l, ws_l, wb_k, ws_k, lpath, kpath, pdf, tmp)
+            wb_l.save(lpath)
+            wb_k.save(kpath)
+            Path(idx_file).write_text(json.dumps(pdf, ensure_ascii=False), encoding="utf-8")
+            out = os.path.join(tmp, "out.xlsx")
+            cmd = [
+                sys.executable, "-B", str(SCRIPTS_DIR / "build_kac_audit_workbook.py"),
+                "--lsr-dir", lsr_dir, "--kac-dir", kac_dir, "--pdf-index", idx_file,
+                "--audit-date", "2026-12-12", "--q-end", "2026-09-30", "--out", out,
+                *(extra_args or ["--market-scope", "none"]),
+            ]
+            res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8")
+            wb_out = openpyxl.load_workbook(out) if os.path.exists(out) else None
+            return res, wb_out
+
+    # H-1: KAC col 8 -> col 11 (k_conv) -> col 12 (p_unit) and ZSR col 15 -> col 16
+    def _h1_kconv(wl, ls, wk, ka, lp, kp, pdf, tmp):
+        ka["F15"], ka["G15"], ka["H15"], ka["K15"], ka["L15"], ka["T15"] = "рулон", 12200.0, 10000.0, 100, 10000.0, 10000.0
+        ls["N42"], ls["P42"] = 10000.0, 1000000.0
+        for r in (16, 17):
+            ka[f"G{r}"], ka[f"H{r}"], ka[f"L{r}"], ka[f"T{r}"] = 15000.0, 12295.08, 12295.08, 12295.08
+    _, wb = _run_case(_h1_kconv)
+    assert wb["Сводная по КП"]["AC6"].value == "❌ Критическая ошибка"
+    assert "не применен коэф. гр. 11" in wb["Сводная по КП"]["AD6"].value
+
+    def _h1_zsr(wl, ls, wk, ka, lp, kp, pdf, tmp):
+        ka["O15"], ka["P15"], ka["T15"] = 2.0, 50.0, 150.0  # 2% of 100 is 2.00, not 50.00!
+        ls["N42"], ls["P42"] = 150.0, 15000.0
+        for r in (16, 17):
+            ka[f"G{r}"], ka[f"H{r}"], ka[f"L{r}"], ka[f"T{r}"] = 244.0, 200.0, 200.0, 200.0
+    _, wb = _run_case(_h1_zsr)
+    assert wb["Сводная по КП"]["AC6"].value == "❌ Критическая ошибка"
+    assert "ошибка расчета зср" in wb["Сводная по КП"]["AD6"].value.lower()
+
+    # H-2: LSR unit ("км") != KAC unit_pd ("м") and LSR name != KAC name_pd
+    def _h2(wl, ls, wk, ka, lp, kp, pdf, tmp):
+        ls["H42"] = "км"
+    _, wb = _run_case(_h2)
+    assert wb["Сводная по КП"]["AC6"].value == "❌ Критическая ошибка"
+    assert "ЛСР 'км' != КАЦ 'м'" in wb["Сводная по КП"].cell(6, 22).value
+
+    # H-3: Cheaper valid alternative in KAC group with blank col 20 (smet_price)
+    def _h3(wl, ls, wk, ka, lp, kp, pdf, tmp):
+        ka["G16"], ka["H16"], ka["L16"], ka["T16"] = 73.2, 60.0, 60.0, None
+    _, wb = _run_case(_h3)
+    assert wb["Сводная по КП"]["AC6"].value == "❌ Критическая ошибка"
+    assert "100.00 > 60.00" in wb["Сводная по КП"].cell(6, 27).value
+
+    # H-4: Distinct section folders sharing basename КАЦ.xlsx must BOTH be kept
+    with tempfile.TemporaryDirectory() as tmp_c:
+        k1, k2 = Path(tmp_c) / "ЭОМ" / "КАЦ.xlsx", Path(tmp_c) / "СС" / "КАЦ.xlsx"
+        k1.parent.mkdir(); k2.parent.mkdir()
+        openpyxl.Workbook().save(k1); openpyxl.Workbook().save(k2)
+        assert len(bkw.discover_unique_kacs(tmp_c)) == 2
+
+    # M-1: USN winner ("Без НДС (УСН)") accepted as "Да, без НДС/УСН", while majority USN does NOT zero project VAT
+    def _m1_usn_ok(wl, ls, wk, ka, lp, kp, pdf, tmp):
+        ka["G15"], ka["H15"] = 100.0, 100.0
+        ka["G16"], ka["H16"] = 110.0, 110.0
+        next(iter(pdf.values()))["pages"][0]["text"] += " Цена указана без НДС (УСН)."
+    res_usn, wb = _run_case(_m1_usn_ok)
+    assert "VAT: 22%" in res_usn.stdout
+    assert wb["Сводная по КП"]["AC6"].value == "✅ Принято"
+    assert wb["Сводная по КП"].cell(6, 27).value.startswith("Да, без НДС/УСН")
+
+    # M-2: Nested PDF bookmarks preserve multi-page parent span
+    pdf_nested = {
+        "Сборник.pdf": {
+            "num_pages": 2,
+            "outline": [
+                {"title": "ООО Альфа [КП № 501 от 15.08.2026]", "page": 1, "depth": 0},
+                {"title": "Стр. 2 — подпись", "page": 2, "depth": 1},
+            ],
+            "pages": [
+                {"page": 1, "text_len": 100, "text": "ООО Альфа ИНН 7801112233 КП № 501", "blue_px": 0},
+                {"page": 2, "text_len": 100, "text": "Доставка включена. Директор Иванов И.И.", "blue_px": 1500},
+            ],
+        }
+    }
+    m_nest = bkw.PdfMatcher(pdf_nested).resolve("Сборник.pdf", "ООО Альфа [КП № 501 от 15.08.2026]")
+    assert m_nest["pages_str"] == "с. 1-2" and m_nest["blue_px_max"] == 1500 and m_nest["has_fio"]
+
+    # M-3: Market validator rejects root/search-engine URLs & auto-upgrades partial with >=3 valid offers to verified
+    it = {"name": "Щит", "unit": "шт", "supplier": "ООО Завод", "unit_price_no_vat": 500.0, "total_no_vat": 50000.0}
+    it["item_id"] = mv.compute_item_id(it["name"], it["unit"], it["supplier"], it["unit_price_no_vat"])
+    p_it = mv.compute_pareto_scope([it])
+    r_bad_urls = mv.reconcile_market_coverage(
+        [it],
+        {"items": [{"item_id": it["item_id"], "status": "verified", "offers": [
+            {"supplier": "Яндекс", "url": "https://yandex.ru/search/?text=щит", "price_vat": 100.0, "unit": "шт", "checked_at": "2026-12-12"},
+            {"supplier": "ЭТМ", "url": "https://etm.ru/", "price_vat": 100.0, "unit": "шт", "checked_at": "2026-12-12"},
+            {"supplier": "РС", "url": "https://rs24.ru/product/2", "price_vat": 100.0, "unit": "шт", "checked_at": "2026-12-12"},
+        ]}]},
+        "all", p_it, strict_coverage=True, audit_date="2026-12-12",
+    )
+    assert r_bad_urls["summary"]["release_allowed"] is False
+    url_err_codes = {e["code"] for e in r_bad_urls["errors"]}
+    assert "offer_search_engine_url" in url_err_codes and "offer_root_url" in url_err_codes
+
+    r_upgrade = mv.reconcile_market_coverage(
+        [it],
+        {"items": [{"item_id": it["item_id"], "status": "partial", "offers": [
+            {"supplier": "ЭТМ", "url": "https://etm.ru/cat/nn/1", "price_vat": 100.0, "unit": "шт", "checked_at": "2026-12-12"},
+            {"supplier": "РС", "url": "https://rs24.ru/product/2", "price_vat": 110.0, "unit": "шт", "checked_at": "2026-12-12"},
+            {"supplier": "ВИ", "url": "https://vseinstrumenti.ru/product/3", "price_vat": 120.0, "unit": "шт", "checked_at": "2026-12-12"},
+        ]}]},
+        "all", p_it, strict_coverage=True, audit_date="2026-12-12",
+    )
+    assert r_upgrade["summary"]["release_allowed"] is True
+    assert r_upgrade["per_item"][1]["status"] == "verified"
+    assert r_upgrade["per_item"][1]["avg_price_vat"] == 110.0
+
+    # M-4: Doc type without brackets, EDS/УКЭП stamp accepted in ЧЛ-2, and buyer-expense delivery rejected in ЧЛ-8
+    def _m4_eds_and_doctype(wl, ls, wk, ka, lp, kp, pdf, tmp):
+        ka["AF15"] = "КП № 501 от 15.08.2026 ООО АльфаКабель.pdf"
+        pg = next(iter(pdf.values()))["pages"][0]
+        pg["blue_px"] = 0
+        pg["text"] += " ДОКУМЕНТ ПОДПИСАН УСИЛЕННОЙ КВАЛИФИЦИРОВАННОЙ ЭЛЕКТРОННОЙ ПОДПИСЬЮ. Сертификат 01a2b3c4d5e6 Владелец Иванов И.И."
+    _, wb = _run_case(_m4_eds_and_doctype)
+    assert wb["Сводная по КП"]["AC6"].value == "✅ Принято"
+    assert wb["Сводная по КП"].cell(6, 18).value == "Да (КП)"
+    assert "признак ЭЦП" in wb["Сводная по КП"].cell(6, 19).value
+
+    def _m4_deliv_neg(wl, ls, wk, ka, lp, kp, pdf, tmp):
+        ka["Z15"] = "г. Москва"
+        pg = next(iter(pdf.values()))["pages"][0]
+        pg["text"] = pg["text"].replace("Доставка включена", "Возможна доставка на объект за счет Покупателя.")
+    _, wb = _run_case(_m4_deliv_neg)
+    assert wb["Сводная по КП"]["AC6"].value == "❌ Критическая ошибка"
+    assert wb["Сводная по КП"].cell(6, 25).value.startswith("Нет (")
+
+    # L-1: Missing --pdf-index fails with exit 2; leading '=' in user text stored as string data_type='s'
+    res_missing, _ = _run_case(lambda *a: None, extra_args=["--pdf-index", "/nonexistent/pdf_index.json", "--market-scope", "none"])
+    assert res_missing.returncode == 2
+
+    def _l1_formula_guard(wl, ls, wk, ka, lp, kp, pdf, tmp):
+        ka["U15"] = "=ООО ФормулаТест"
+        ka["U15"].data_type = "s"
+    _, wb = _run_case(_l1_formula_guard)
+    c_sup = wb["Сводная по КП"]["C6"]
+    assert c_sup.value == "=ООО ФормулаТест" and c_sup.data_type == "s"
+
+
 if __name__ == "__main__":
     test_syntax_and_skill_structure()
     test_pdf_pipeline_core_and_windows()
@@ -1141,4 +1297,5 @@ if __name__ == "__main__":
     test_market_validator_hardening_m01_m09()
     test_pdf_matcher_and_stamp_hardening_p01_p05()
     test_workbook_audit_hardening_w01_w28()
-    print("ALL KAC-AUDIT TESTS PASSED (10/10 suites)")
+    test_independent_audit_fixes_h1_to_l2()
+    print("ALL KAC-AUDIT TESTS PASSED (11/11 suites)")

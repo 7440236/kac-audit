@@ -103,6 +103,45 @@ def flatten_outline(reader: Any, outline: Any, depth: int = 0) -> list[dict[str,
     return items
 
 
+def detect_pdf_crypto_signatures(reader: Any) -> tuple[bool, set[int]]:
+    """Detect embedded cryptographic PDF signature fields (/FT /Sig) at doc and page levels."""
+    if reader is None:
+        return False, set()
+    doc_sig = False
+    sig_pages: set[int] = set()
+    try:
+        root = reader.trailer.get("/Root", {})
+        if hasattr(root, "get_object"):
+            root = root.get_object()
+        acro = root.get("/AcroForm") if isinstance(root, dict) else None
+        if hasattr(acro, "get_object"):
+            acro = acro.get_object()
+        if isinstance(acro, dict):
+            if int(acro.get("/SigFlags", 0) or 0) > 0:
+                doc_sig = True
+            for fld_ref in acro.get("/Fields", []) or []:
+                fld = fld_ref.get_object() if hasattr(fld_ref, "get_object") else fld_ref
+                if isinstance(fld, dict) and str(fld.get("/FT", "")) == "/Sig":
+                    doc_sig = True
+    except Exception:
+        pass
+    try:
+        for idx, page in enumerate(reader.pages, 1):
+            annots = page.get("/Annots") or []
+            if hasattr(annots, "get_object"):
+                annots = annots.get_object()
+            for a_ref in annots if isinstance(annots, list) else []:
+                annot = a_ref.get_object() if hasattr(a_ref, "get_object") else a_ref
+                if isinstance(annot, dict) and (
+                    str(annot.get("/FT", "")) == "/Sig" or "/V" in annot and str(annot.get("/Subtype", "")) == "/Widget" and str(annot.get("/FT", "")) == "/Sig"
+                ):
+                    doc_sig = True
+                    sig_pages.add(idx)
+    except Exception:
+        pass
+    return doc_sig, sig_pages
+
+
 def _pick_best_fallback(candidates: list[tuple[str, str]]) -> tuple[str, str]:
     """Choose best candidate when none passed strict usability threshold."""
     non_empty = [(m, t) for m, t in candidates if visible_text_len(t) > 0]
@@ -152,6 +191,7 @@ def index_single_pdf(
     num_pages = len(reader.pages) if reader is not None else count_pages(path)
     if num_pages == 0 and inspection:
         num_pages = int(inspection.get("page_count") or 0)
+    doc_has_sig, sig_pages = detect_pdf_crypto_signatures(reader)
 
     # 3. Collect per-page image & blue stamp/signature stats (always from original PDF)
     img_stats: list[dict[str, Any]] = []
@@ -409,6 +449,7 @@ def index_single_pdf(
             "small_imgs": st["small_imgs"],
             "full_page_scan": st["full_page_scan"],
             "blue_px": st["blue_px"],
+            "has_pdf_sig": (idx in sig_pages) or (doc_has_sig and num_pages == 1),
         })
 
         if export_md_dir is not None:
@@ -446,6 +487,7 @@ def index_single_pdf(
         "extractors_used": dict(extractor_counter),
         "fallback_reason": fallback_reason,
         "images_total": images_total,
+        "has_pdf_sig": doc_has_sig,
         "invisible_chars_removed": total_invisible_removed,
         "pdf_inspector": inspection,
         "pages": pages_info,
@@ -540,16 +582,17 @@ def main() -> None:
         ]
 
     export_md_dir = args.export_markdown.strip() or None
-    base_counts = Counter(os.path.basename(p) for p in pdf_paths)
+    base_counts = Counter(os.path.basename(p).lower() for p in pdf_paths)
     is_dir_input = os.path.isdir(args.pdf_dir)
     result: dict[str, Any] = {}
     for path in pdf_paths:
         fn = os.path.basename(path)
         rel = os.path.relpath(path, args.pdf_dir).replace("\\", "/") if is_dir_input else fn
-        key = rel if base_counts[fn] > 1 else fn
+        has_dup_base = base_counts[fn.lower()] > 1
+        key = rel if has_dup_base else fn
         export_stem = (
             os.path.splitext(rel)[0].replace("/", "__")
-            if base_counts[fn] > 1
+            if has_dup_base
             else os.path.splitext(fn)[0]
         )
         info = index_single_pdf(

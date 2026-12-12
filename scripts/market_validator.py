@@ -47,6 +47,11 @@ _TWO_LEVEL_SUFFIXES = frozenset({
     "com.kz", "org.kz", "com.by", "com.cn", "co.jp", "com.au", "com.tr",
 })
 
+_SEARCH_ENGINE_DOMAINS = frozenset({
+    "yandex.ru", "ya.ru", "yandex.com", "yandex.by", "yandex.kz",
+    "google.com", "google.ru", "bing.com", "duckduckgo.com", "rambler.ru",
+})
+
 _SUPPLIER_PREFIX_RE = re.compile(
     r"^(?:ооо|зао|оао|пао|ао|ип|тд|гк|нпо|нпф|пк|ск|фирма|компания|торговый\s+дом|группа\s+компаний)\b\s*",
     re.IGNORECASE,
@@ -94,6 +99,8 @@ _UNIT_SYNONYMS = {
     "пач": "пач", "пачка": "пач",
     "секц": "секц", "секция": "секц",
     "набор": "набор", "пара": "пара",
+    "км": "км", "километр": "км", "1000м": "км",
+    "100м": "100м", "1000шт": "1000шт", "тысшт": "1000шт",
 }
 
 
@@ -178,6 +185,19 @@ def extract_url_domain(url):
     if not host or "." not in host:
         return ""
     return host
+
+
+def has_non_root_url_target(url):
+    """Return True if URL points to a specific path or query (not bare domain homepage '/')."""
+    raw = str(url or "").strip()
+    if not re.match(r"^https?://", raw, re.IGNORECASE):
+        return False
+    try:
+        parsed = urlparse(raw)
+    except ValueError:
+        return False
+    path_clean = (parsed.path or "").strip("/")
+    return bool(path_clean or parsed.query)
 
 
 def extract_market_domains(note):
@@ -436,6 +456,18 @@ def validate_offer(offer, est_unit, location, audit_dt=None, strict_coverage=Fal
         errors.append({"code": "offer_missing_supplier", "location": location, "message": "не указан supplier"})
     if not base_domain:
         errors.append({"code": "offer_invalid_url", "location": location, "message": f"некорректный прямой URL ({url!r})"})
+    elif base_domain in _SEARCH_ENGINE_DOMAINS or host.startswith("go.mail."):
+        errors.append({
+            "code": "offer_search_engine_url",
+            "location": location,
+            "message": f"ссылка ведет на поисковую систему '{host}' вместо карточки товара поставщика",
+        })
+    elif not has_non_root_url_target(url):
+        errors.append({
+            "code": "offer_root_url",
+            "location": location,
+            "message": f"указана главная страница сайта '{url}' вместо прямой ссылки на карточку товара или прайс-лист",
+        })
     if price_vat is None:
         errors.append({"code": "offer_invalid_price", "location": location, "message": f"некорректная конечная положительная price_vat={raw_price!r}"})
 
@@ -693,11 +725,21 @@ def evaluate_market_record(rec, item, location, strict_coverage=False, audit_dt=
                     "message": "для статуса 'partial' требуется 1–2 валидных предложения в offers[]",
                 })
             elif n_valid >= 3 and not errors:
+                # Auto-upgrade partial -> verified when >=3 valid independent offers are present
+                computed_avg = round(sum(o["price_vat"] for o in valid_offers) / n_valid, 2)
                 warnings.append({
-                    "code": "partial_has_three_offers",
+                    "code": "partial_upgraded_to_verified",
                     "location": location,
-                    "message": f"найдено {n_valid} валидных предложений — рекомендуется сменить status на 'verified'",
+                    "message": f"найдено {n_valid} валидных независимых предложений — статус автоматически повышен с 'partial' до 'verified' (средняя {computed_avg:.2f} руб.)",
                 })
+                note_full = _format_offers_note("verified", valid_offers, est_unit, extra_note, queries=queries_clean)
+                return {
+                    "status": "verified",
+                    "avg_price_vat": computed_avg,
+                    "note": note_full,
+                    "offers_count": n_valid, "unique_domains": n_valid, "is_legacy": False,
+                    "errors": errors, "warnings": warnings,
+                }
             note_full = _format_offers_note("partial", valid_offers, est_unit, extra_note, queries=queries_clean)
             return {
                 "status": "partial" if n_valid > 0 else "not_searched",
@@ -718,7 +760,20 @@ def evaluate_market_record(rec, item, location, strict_coverage=False, audit_dt=
                             urls.append(str(u).strip())
                 else:
                     errors.append({"code": "invalid_evidence_urls", "location": location, "message": "evidence_urls должен быть массивом URL"})
-            valid_urls = [u for u in urls if extract_url_domain(u)]
+            valid_urls = []
+            for u in urls:
+                h = extract_url_domain(u)
+                bd = extract_base_domain(h) if h else ""
+                if not bd:
+                    continue
+                if bd in _SEARCH_ENGINE_DOMAINS or h.startswith("go.mail."):
+                    errors.append({
+                        "code": "evidence_search_engine_url",
+                        "location": location,
+                        "message": f"evidence_url ведет на поисковую систему '{h}' вместо страницы поставщика/производителя",
+                    })
+                    continue
+                valid_urls.append(u)
             if not valid_urls:
                 errors.append({
                     "code": "unsubstantiated_on_request",
@@ -729,6 +784,12 @@ def evaluate_market_record(rec, item, location, strict_coverage=False, audit_dt=
                 rec.get("checked_at"), audit_dt, location, errors, warnings,
                 required=False, strict_coverage=strict_coverage,
             )
+            if strict_coverage and not checked_at:
+                warnings.append({
+                    "code": "missing_date_on_request",
+                    "location": location,
+                    "message": "рекомендуется указывать дату проверки checked_at (YYYY-MM-DD) для статуса 'on_request'",
+                })
             dt_part = f", {checked_at}" if checked_at else ""
             url_part = ", ".join(valid_urls) if valid_urls else "ссылка не указана"
             note_full = (
@@ -1223,7 +1284,8 @@ def reconcile_market_coverage(
             warnings.extend(res["warnings"])
 
             is_priced_attempt = (
-                (isinstance(rec, dict) and str(rec.get("status") or "").lower() == "verified")
+                res["status"] == "verified"
+                or (isinstance(rec, dict) and str(rec.get("status") or "").lower() == "verified")
                 or (isinstance(rec, dict) and not _is_v2_record(rec) and rec.get("avg_price_vat") not in (None, "", 0, 0.0))
             )
             if is_priced_attempt:
