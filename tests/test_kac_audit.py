@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import ast
+import io
 import json
 import os
 import re
@@ -20,6 +21,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import openpyxl
+from PIL import Image, ImageDraw
 
 SKILL_ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = SKILL_ROOT / "scripts"
@@ -805,6 +807,329 @@ def test_e2e_strict_coverage_queue_and_521_cli():
         assert os.path.exists(out_521_ok)
 
 
+def test_market_validator_hardening_m01_m09():
+    """Regression suite for M01-M09, W18, W27, W28 (base-domain eTLD+1, pack_qty, NaN/bool, future date, strict IDs)."""
+    agg2 = [
+        {"name": "Кабель ВВГнг(А)-LS 3х2,5", "unit": "м", "supplier": "ООО Альфа", "unit_price_no_vat": 100.0, "total_no_vat": 10000.0},
+        {"name": "Кабель ВВГнг(А)-LS 3х2,5", "unit": "м", "supplier": "ООО Бета", "unit_price_no_vat": 200.0, "total_no_vat": 2000.0},
+    ]
+    for it in agg2:
+        it["item_id"] = mv.compute_item_id(it["name"], it["unit"], it["supplier"], it["unit_price_no_vat"])
+    p2 = mv.compute_pareto_scope(agg2)
+    agg1 = [agg2[0]]
+    p1 = mv.compute_pareto_scope(agg1)
+    id1 = agg1[0]["item_id"]
+
+    def _base_offers():
+        return [
+            {"supplier": "Тест 1", "url": "https://shop1.example/p/1", "price_vat": 110.0, "unit": "м", "checked_at": "2026-12-12"},
+            {"supplier": "Тест 2", "url": "https://shop2.example/p/1", "price_vat": 120.0, "unit": "м", "checked_at": "2026-12-12"},
+            {"supplier": "Тест 3", "url": "https://shop3.example/p/1", "price_vat": 130.0, "unit": "м", "checked_at": "2026-12-12"},
+        ]
+
+    # M01 / W27: by_name forbidden under strict_coverage
+    r_m01 = mv.reconcile_market_coverage(
+        agg2, {"by_name": {agg2[0]["name"]: {"status": "verified", "offers": _base_offers()}}},
+        "all", p2, strict_coverage=True, audit_date="2026-12-12",
+    )
+    assert r_m01["summary"]["release_allowed"] is False
+    assert any(e["code"] == "legacy_key_forbidden" and e["location"] == "by_name" for e in r_m01["errors"])
+
+    # M02: Subdomains of one base domain & duplicate supplier name rejected
+    sub_offers = [
+        {"supplier": "ООО Единый магазин", "url": f"https://city{i}.shop.example/p/1", "price_vat": 110.0 + i * 10, "unit": "м", "checked_at": "2026-12-12"}
+        for i in range(3)
+    ]
+    r_m02 = mv.reconcile_market_coverage(
+        agg1, {"items": [{"item_id": id1, "status": "verified", "offers": sub_offers}]},
+        "all", p1, strict_coverage=True, audit_date="2026-12-12",
+    )
+    assert r_m02["summary"]["release_allowed"] is False
+    assert r_m02["per_item"][1]["avg_price_vat"] is None
+    assert any(e["code"] == "duplicate_offer_domain" for e in r_m02["errors"])
+    assert any(e["code"] == "duplicate_offer_supplier" for e in r_m02["errors"])
+    assert mv.extract_base_domain("https://spb.store.spb.ru/item/1") == "store.spb.ru"
+
+    # M03: Text-only unit_conversion_note rejected; numeric pack_qty converts programmatically
+    o_text_only = _base_offers()
+    o_text_only[0] = {"supplier": "Тест 1", "url": "https://shop1.example/p/1", "price_vat": 11000.0, "unit": "бухта", "unit_conversion_note": "100 м", "checked_at": "2026-12-12"}
+    r_m03_bad = mv.reconcile_market_coverage(
+        agg1, {"items": [{"item_id": id1, "status": "verified", "offers": o_text_only}]},
+        "all", p1, strict_coverage=True, audit_date="2026-12-12",
+    )
+    assert r_m03_bad["summary"]["release_allowed"] is False
+    assert any(e["code"] == "offer_unit_mismatch" for e in r_m03_bad["errors"])
+
+    o_pack_qty = _base_offers()
+    o_pack_qty[0] = {"supplier": "Тест 1", "url": "https://shop1.example/p/1", "price_vat": 11000.0, "unit": "бухта", "pack_qty": 100, "checked_at": "2026-12-12"}
+    r_m03_ok = mv.reconcile_market_coverage(
+        agg1, {"items": [{"item_id": id1, "status": "verified", "offers": o_pack_qty}]},
+        "all", p1, strict_coverage=True, audit_date="2026-12-12",
+    )
+    assert r_m03_ok["summary"]["release_allowed"] is True
+    assert r_m03_ok["per_item"][1]["avg_price_vat"] == 120.0  # (11000/100 + 120 + 130) / 3
+
+    # M04 / M05 / M08: not_found requires ALL THREE (queries list, note/result, checked_at)
+    for bad_nf in (
+        {"item_id": id1, "status": "not_found", "queries": ["Кабель цена"], "note": "Цен нет"},  # M04 no date
+        {"item_id": id1, "status": "not_found", "queries": ["Кабель цена"], "checked_at": "2026-12-12"},  # M05 no note
+        {"item_id": id1, "status": "not_found", "queries": "строка вместо списка", "checked_at": "2026-12-12", "note": "Цен нет"},  # M08 string queries
+    ):
+        r_nf = mv.reconcile_market_coverage(agg1, {"items": [bad_nf]}, "all", p1, strict_coverage=True, audit_date="2026-12-12")
+        assert r_nf["summary"]["release_allowed"] is False, bad_nf
+        assert r_nf["per_item"][1]["status"] == "not_searched"
+
+    # M06: NaN, Inf, bool rejected
+    for bad_p in (float("nan"), float("inf"), True):
+        o_badp = _base_offers()
+        o_badp[0]["price_vat"] = bad_p
+        r_m06 = mv.reconcile_market_coverage(agg1, {"items": [{"item_id": id1, "status": "verified", "offers": o_badp}]}, "all", p1, strict_coverage=True, audit_date="2026-12-12")
+        assert r_m06["summary"]["release_allowed"] is False
+        assert r_m06["per_item"][1]["avg_price_vat"] is None
+
+    # M07: items[] without item_id (pos-only) or mismatched name/unit rejected
+    r_m07 = mv.reconcile_market_coverage(
+        agg1, {"items": [{"pos": 1, "name": "Другой товар", "status": "verified", "offers": _base_offers()}]},
+        "all", p1, strict_coverage=True, audit_date="2026-12-12",
+    )
+    assert r_m07["summary"]["release_allowed"] is False
+    assert any(e["code"] == "missing_item_id" for e in r_m07["errors"])
+
+    # M09: future checked_at > audit_date rejected
+    o_fut = _base_offers()
+    o_fut[0]["checked_at"] = "2027-01-15"
+    r_m09 = mv.reconcile_market_coverage(agg1, {"items": [{"item_id": id1, "status": "verified", "offers": o_fut}]}, "all", p1, strict_coverage=True, audit_date="2026-12-12")
+    assert r_m09["summary"]["release_allowed"] is False
+    assert any(e["code"] == "future_date" for e in r_m09["errors"])
+
+    # W28: invalid legacy v1 record downgraded even when strict_coverage=False
+    r_w28 = mv.reconcile_market_coverage(
+        agg1, {"by_pos": {"1": {"avg_price_vat": 120.0, "note": "https://one.example/item"}}},
+        "all", p1, strict_coverage=False, audit_date="2026-12-12",
+    )
+    assert r_w28["per_item"][1]["status"] == "partial"
+    assert r_w28["per_item"][1]["avg_price_vat"] is None
+    assert r_w28["summary"]["documented_in_scope"] == 0
+
+    # W18: empty registry blocks under strict_coverage
+    r_w18 = mv.reconcile_market_coverage([], {}, "all", mv.compute_pareto_scope([]), strict_coverage=True, audit_date="2026-12-12")
+    assert r_w18["summary"]["empty_registry"] is True
+    assert r_w18["summary"]["release_allowed"] is False
+
+
+def test_pdf_matcher_and_stamp_hardening_p01_p05():
+    """Regression suite for P01-P05: duplicate basename disambiguation, whole-token numbers, blue filter, code dates, 0-page PDF."""
+    # P01: duplicate basenames disambiguated by INN/supplier regardless of dict order
+    idx_dup = {
+        "A/КП.pdf": {"num_pages": 1, "pages": [{"text": "Первая организация ИНН 1111111111"}]},
+        "B/КП.pdf": {"num_pages": 1, "pages": [{"text": "Вторая организация ИНН 2222222222"}]},
+    }
+    r1 = bkw.PdfMatcher(idx_dup).resolve("", "КП.pdf", supplier="Вторая организация", inn="2222222222")
+    r2 = bkw.PdfMatcher(dict(reversed(list(idx_dup.items())))).resolve("", "КП.pdf", supplier="Вторая организация", inn="2222222222")
+    assert r1["matched_pdf"] == "B/КП.pdf" and r2["matched_pdf"] == "B/КП.pdf"
+
+    # P02: whole-token number matching (123 must NOT match 91234 or foreign date/supplier)
+    idx_tok = {
+        "Сборник.pdf": {
+            "num_pages": 1,
+            "outline": [{"title": "Гамма [КП № 91234 от 11.07.2026]", "page": 1}],
+            "pages": [{"text": "Гамма. Номер 91234, дата 11.07.2026.", "blue_px": 1000}],
+        }
+    }
+    hit = bkw.PdfMatcher(idx_tok).resolve("Сборник.pdf", "Альфа [КП № 123 от 10.08.2026]", "Альфа", "1111111111")
+    assert hit["found"] is False and hit["blue_px_max"] == 0
+
+    # P03: small 20x20 solid blue square rejected; realistic blue stamp ring on white canvas detected
+    buf_small = io.BytesIO()
+    Image.new("RGB", (20, 20), color=(0, 0, 170)).save(buf_small, format="PNG")
+    px_small, _ = extract_pdfs.detect_blue_stamp_or_sig(buf_small.getvalue())
+    assert px_small == 0
+
+    buf_stamp = io.BytesIO()
+    img_s = Image.new("RGB", (140, 140), color=(255, 255, 255))
+    draw = ImageDraw.Draw(img_s)
+    draw.ellipse((15, 15, 125, 125), outline=(20, 40, 180), width=5)
+    draw.ellipse((35, 35, 105, 105), outline=(20, 40, 180), width=3)
+    img_s.save(buf_stamp, format="PNG")
+    px_stamp, _ = extract_pdfs.detect_blue_stamp_or_sig(buf_stamp.getvalue())
+    assert px_stamp >= 350
+
+    # P04: date inside underscores of TC code
+    assert bkw.extract_doc_date("", "", "ТЦ_20.1.01.01_78_7801112233_15.08.2026_02_1.1") == "15.08.2026"
+
+    # P05: 0-page empty PDF
+    r_empty = bkw.PdfMatcher({"КП.pdf": {"num_pages": 0, "pages": []}}).resolve("", "КП.pdf")
+    assert r_empty["found"] is False and r_empty.get("empty_pdf") is True
+
+
+def test_workbook_audit_hardening_w01_w28():
+    """E2E regression suite for W01-W26 (arithmetic, formulas, row-order invariance, multi-sheet, regions, empty registry, unused KAC groups)."""
+    def _run_case(mutate_fn, extra_args=None, audit_date="2026-12-12"):
+        with tempfile.TemporaryDirectory() as tmp:
+            lsr_dir, kac_dir, idx_file = _build_fixture_project(tmp)
+            lpath = Path(lsr_dir) / "ЛСР_ЭОМ.xlsx"
+            kpath = Path(kac_dir) / "sub_eom" / "Конъюнктурный_анализ_ЭОМ.xlsx"
+            wb_l = openpyxl.load_workbook(lpath)
+            wb_k = openpyxl.load_workbook(kpath)
+            ws_l, ws_k = wb_l.active, wb_k.active
+            ws_l.delete_rows(43, 3)
+            ws_k.delete_rows(18, 4)
+            pdf = json.loads(Path(idx_file).read_text(encoding="utf-8"))
+            mutate_fn(wb_l, ws_l, wb_k, ws_k, kpath, pdf, tmp)
+            wb_l.save(lpath)
+            wb_k.save(kpath)
+            Path(idx_file).write_text(json.dumps(pdf, ensure_ascii=False), encoding="utf-8")
+            out = os.path.join(tmp, "out.xlsx")
+            cmd = [
+                sys.executable, "-B", str(SCRIPTS_DIR / "build_kac_audit_workbook.py"),
+                "--lsr-dir", lsr_dir, "--kac-dir", kac_dir, "--pdf-index", idx_file,
+                "--audit-date", audit_date, "--q-end", "2026-09-30", "--out", out,
+                *(extra_args or ["--market-scope", "none"]),
+            ]
+            res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8")
+            wb_out = openpyxl.load_workbook(out) if os.path.exists(out) else None
+            return res, wb_out
+
+    # W01: LSR arithmetic mismatch caught & totals consistent across sheets
+    res, wb = _run_case(lambda wl, ls, wk, ka, kp, pdf, tmp: ls.__setitem__("P42", 90000))
+    assert res.returncode == 0 and wb["Сводная по КП"]["AC6"].value == "❌ Критическая ошибка"
+    assert wb["Аудит КАЦ (421пр)"]["E4"].value == 10000 and wb["Детализация по ЛСР"]["L4"].value == 10000
+
+    # W02: LSR unit price != KAC smet_price
+    def _w02(wl, ls, wk, ka, kp, pdf, tmp):
+        ls["N42"], ls["P42"] = 500, 50000
+    res, wb = _run_case(_w02)
+    assert wb["Сводная по КП"]["AC6"].value == "❌ Критическая ошибка"
+    assert "цена ЛСР (500.00) != КАЦ (100.00)" in wb["Сводная по КП"]["AD6"].value
+
+    # W03 + W04 + W05 + W06 + W08 + W09 + W10 + W11 + W12 + W13 + W14
+    def _w04(wl, ls, wk, ka, kp, pdf, tmp):
+        ka["D15"] = "Насос дренажный"
+    _, wb = _run_case(_w04)
+    assert wb["Сводная по КП"]["AC6"].value == "⚠️ Требует уточнения"
+
+    def _w05(wl, ls, wk, ka, kp, pdf, tmp):
+        ls["N42"] = "=50+50"
+    _, wb = _run_case(_w05)
+    assert wb["Сводная по КП"]["AC6"].value == "❌ Критическая ошибка" and "невычисленн" in wb["Сводная по КП"]["AD6"].value.lower()
+
+    def _w06(wl, ls, wk, ka, kp, pdf, tmp):
+        ka["I15"] = "01.01.2020"
+    _, wb = _run_case(_w06)
+    assert wb["Сводная по КП"]["AC6"].value == "❌ Критическая ошибка" and "01.01.2020" in wb["Сводная по КП"]["AD6"].value
+
+    # W07 vs W25: row-order invariance when merging 2 LSR rows into 1 unique item
+    def _merge_case(reverse_rows: bool):
+        def _mut(wl, ls, wk, ka, kp, pdf, tmp):
+            for c in range(1, 17):
+                ls.cell(43, c).value = ls.cell(42, c).value
+            ls["A43"] = "2"
+            ls["B43"] = ls["B42"].value[:-3] + "7.1"
+            for c in range(1, 33):
+                ka.cell(18, c).value = ka.cell(15, c).value
+            ka["A18"], ka["B18"], ka["Z18"], ka["AF18"] = "7.1", ls["B43"].value, None, "Неизвестный_файл.pdf"
+            if reverse_rows:
+                row42 = [ls.cell(42, c).value for c in range(1, 17)]
+                for c in range(1, 17):
+                    ls.cell(42, c).value = ls.cell(43, c).value
+                    ls.cell(43, c).value = row42[c - 1]
+        _, wb_m = _run_case(_mut)
+        w1 = wb_m["Сводная по КП"]
+        return (w1["AC6"].value, w1["AD6"].value, [w1.cell(6, c).value for c in range(18, 29)], wb_m["Проверка файлов КП (PDF)"].max_row - 3)
+
+    w07_res = _merge_case(False)
+    w25_res = _merge_case(True)
+    assert w07_res == w25_res and w07_res[0] == "❌ Критическая ошибка" and w07_res[3] == 2
+
+    # W08: local supplier with deliv_rub > 0 accepted cleanly
+    def _w08(wl, ls, wk, ka, kp, pdf, tmp):
+        ka["N15"], ka["T15"] = 5.0, 105.0
+        ls["N42"], ls["P42"] = 105.0, 10500.0
+    _, wb = _run_case(_w08)
+    assert wb["Сводная по КП"]["AC6"].value == "✅ Принято"
+
+    # W10: position without FIO flagged
+    def _w10(wl, ls, wk, ka, kp, pdf, tmp):
+        p = next(iter(pdf.values()))["pages"][0]
+        p["text"] = "КП № 501 от 15.08.2026. Доставка включена. Должность: менеджер."
+        p["text_len"] = len(p["text"])
+    _, wb = _run_case(_w10)
+    assert "нет ФИО" in wb["Сводная по КП"].cell(6, 23).value
+
+    # W11: malformed code ТЦ_
+    def _w11(wl, ls, wk, ka, kp, pdf, tmp):
+        ka["B15"] = ls["B42"] = "ТЦ_"
+    _, wb = _run_case(_w11)
+    assert wb["Сводная по КП"]["AC6"].value == "❌ Критическая ошибка" and "ТЦ_" in wb["Сводная по КП"].cell(6, 28).value
+
+    # W12 & W13: Pushkino MO != Pushkin SPb; region mismatch counted as yellow warn on Sheet 4
+    def _w12(wl, ls, wk, ka, kp, pdf, tmp):
+        ka["Z15"] = "г. Пушкино, Московская область"
+    _, wb = _run_case(_w12)
+    assert wb["Сводная по КП"]["AC6"].value == "⚠️ Требует уточнения"
+    assert [wb["Сводка по чек-листу"].cell(10, c).value for c in (2, 3, 4)] == [0, 1, 0]
+
+    # W14: exactly 6 calendar months (12.03.2026 at 2026-09-12) accepted
+    def _w14(wl, ls, wk, ka, kp, pdf, tmp):
+        ka["B15"] = ls["B42"] = ka["B15"].value.replace("15.08.2026", "12.03.2026")
+        ka["I15"] = "12.03.2026"
+        ka["AF15"] = ka["AF15"].value.replace("15.08.2026", "12.03.2026")
+        k0 = next(iter(pdf))
+        k1 = k0.replace("15_08_2026", "12_03_2026")
+        pdf[k1] = pdf.pop(k0)
+        pdf[k1]["filename"] = pdf[k1]["rel_path"] = k1
+        pdf[k1]["pages"][0]["text"] = pdf[k1]["pages"][0]["text"].replace("15.08.2026", "12.03.2026")
+    _, wb = _run_case(_w14, audit_date="2026-09-12")
+    assert wb["Сводная по КП"]["AC6"].value == "✅ Принято"
+
+    # W15 / W16 / W17: multi-sheet LSR, row 35 TC row, and non-standard КП_10 blocking
+    def _w15(wl, ls, wk, ka, kp, pdf, tmp):
+        ws2 = wl.create_sheet("ДопСмета")
+        for c in range(1, 17):
+            ws2.cell(35, c).value = ls.cell(42, c).value
+        ws2["B35"] = ls["B42"].value[:-3] + "10.1"
+        ws2["C35"] = "Дополнительный ресурс"
+    _, wb = _run_case(_w15)
+    assert wb["Сводная по КП"].max_row == 7  # 2 unique rows parsed across 2 sheets & row 35!
+
+    def _w17(wl, ls, wk, ka, kp, pdf, tmp):
+        for c in range(1, 17):
+            ls.cell(43, c).value = ls.cell(42, c).value
+        ls["B43"], ls["C43"] = "КП_10", "Нестандартная строка"
+    res_w17, _ = _run_case(_w17, extra_args=["--market-scope", "none", "--strict-coverage"])
+    assert res_w17.returncode == 2 and "КП_10" in res_w17.stderr
+
+    # W18: empty registry -> blocks with --strict-coverage AND safe formulas with --market-scope none
+    res_e_strict, _ = _run_case(lambda wl, ls, wk, ka, kp, pdf, tmp: ls.delete_rows(42, 1), extra_args=["--market-scope", "all", "--strict-coverage"])
+    assert res_e_strict.returncode == 2
+    res_e_none, wb_e = _run_case(lambda wl, ls, wk, ka, kp, pdf, tmp: ls.delete_rows(42, 1), extra_args=["--market-scope", "none"])
+    assert res_e_none.returncode == 0
+    assert "=IF(" in str(wb_e["Сводка по чек-листу"]["E4"].value)
+    assert wb_e["Сводка по чек-листу"]["C19"].value == 0.0
+    assert "⚠️ Пустой реестр" == wb_e["Сводная по КП"]["O3"].value
+
+    # W21: --strict-coverage without --market-scope exits 2
+    res_w21, _ = _run_case(lambda wl, ls, wk, ka, kp, pdf, tmp: None, extra_args=["--strict-coverage"])
+    assert res_w21.returncode == 2 and "--market-scope" in res_w21.stderr
+
+    # W24: conflicting duplicate code in second KAC file flagged in ch11
+    def _w24(wl, ls, wk, ka, kp, pdf, tmp):
+        ka["Z15"] = None
+        wk.save(kp.with_name("А_Конфликт.xlsx"))
+        ka["Z15"] = "г. Санкт-Петербург"
+    _, wb = _run_case(_w24)
+    assert wb["Сводная по КП"]["AC6"].value == "❌ Критическая ошибка" and "конфликт шифра" in wb["Сводная по КП"].cell(6, 28).value.lower()
+
+    # W26: unused group inside used KAC file appears on Sheet 4 notes
+    def _w26(wl, ls, wk, ka, kp, pdf, tmp):
+        for c in range(1, 33):
+            ka.cell(18, c).value = ka.cell(15, c).value
+        ka["A18"], ka["B18"], ka["C18"] = "9.1", ka["B15"].value[:-3] + "9.1", "Материал без ЛСР"
+    _, wb = _run_case(_w26)
+    s4_notes = [str(r[0]) for r in wb["Сводка по чек-листу"].values if r and r[0] and str(r[0]).startswith("КАЦ без")]
+    assert any("поз.9" in n for n in s4_notes), s4_notes
+
+
 if __name__ == "__main__":
     test_syntax_and_skill_structure()
     test_pdf_pipeline_core_and_windows()
@@ -813,4 +1138,7 @@ if __name__ == "__main__":
     test_pareto_scope_math()
     test_structured_v2_reconciliation_and_edge_cases()
     test_e2e_strict_coverage_queue_and_521_cli()
-    print("ALL KAC-AUDIT TESTS PASSED (7/7 suites)")
+    test_market_validator_hardening_m01_m09()
+    test_pdf_matcher_and_stamp_hardening_p01_p05()
+    test_workbook_audit_hardening_w01_w28()
+    print("ALL KAC-AUDIT TESTS PASSED (10/10 suites)")

@@ -55,7 +55,11 @@ from pdf_pipeline import (
 
 
 def detect_blue_stamp_or_sig(img_bytes: bytes) -> tuple[int, tuple[int, int]]:
-    """Detect clusters of blue/indigo/violet ink typical of Russian stamps and wet-ink signatures."""
+    """Detect clusters of blue/indigo/violet ink typical of Russian stamps and wet-ink signatures.
+
+    Filters out tiny icons (<40 px) and solid/flat blue rectangles (>80% uniform blue with
+    no paper background contrast) so a solid blue graphic swatch isn't mistaken for a stamp.
+    """
     try:
         import numpy as np
         from PIL import Image
@@ -65,6 +69,8 @@ def detect_blue_stamp_or_sig(img_bytes: bytes) -> tuple[int, tuple[int, int]]:
     try:
         im = Image.open(io.BytesIO(img_bytes)).convert("RGB")
         w, h = im.size
+        if min(w, h) < 40:
+            return 0, (w, h)
         if max(w, h) > 1200:
             scale = 1200 / max(w, h)
             im = im.resize((int(w * scale), int(h * scale)))
@@ -72,6 +78,10 @@ def detect_blue_stamp_or_sig(img_bytes: bytes) -> tuple[int, tuple[int, int]]:
         r, g, b = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
         blue_mask = (b - r > 30) & (b > 70) & (r < 200) & (g < 210)
         blue_px = int(blue_mask.sum())
+        total_px = max(1, int(arr.shape[0] * arr.shape[1]))
+        # A real stamp/signature has strokes on a lighter paper background, never >80% solid blue fill
+        if blue_px / total_px > 0.80:
+            return 0, (w, h)
         return blue_px, (w, h)
     except Exception:
         return 0, (0, 0)

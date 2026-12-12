@@ -5,25 +5,27 @@ and queue exporter for kac-audit.
 
 Supports:
 - Structured v2 market_prices.json (items[] / by_id{}) with per-offer supplier, URL,
-  price_vat, unit, checked_at and programmatic average/range/note generation.
+  price_vat, unit (plus optional explicit pack_qty conversion), checked_at (<= audit_date),
+  and programmatic average/range/note generation.
 - Five explicit search statuses (+ outside_pareto / skipped_by_mode for pareto/none modes):
-    verified        -> 🟢 Проверено (>= 3 unique-domain valid offers -> cell fill H/I/L)
+    verified        -> 🟢 Проверено (>= 3 independent sellers/base domains -> cell fill H/I/L)
     partial         -> 🟡 Частично проверено (1-2 valid offers -> no cell fill)
     on_request      -> 🟠 Цена по запросу (requires evidence_url -> no cell fill)
-    not_found       -> 🔴 Цена не найдена (requires search queries + result -> no cell fill)
+    not_found       -> 🔴 Цена не найдена (requires queries[] + note/result + checked_at -> no cell fill)
     not_searched    -> ⚪ Поиск не выполнен (blocks release under --strict-coverage)
     outside_pareto  -> ➖ Вне отсечки Парето (only in --market-scope pareto for idx > pareto_count)
     skipped_by_mode -> ➖ Проверка отключена (only in --market-scope none)
-- Legacy v1 format (by_pos / by_name / unverified_by_pos / bespoke_rules) for backwards
-  compatibility when --strict-coverage is NOT enabled.
+- Legacy v1 format (by_pos / by_name / unverified_by_pos / bespoke_rules) ONLY when
+  --strict-coverage is NOT enabled (and invalid entries never receive 'verified' or a price).
 """
 from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
-from datetime import datetime
+from datetime import datetime, timedelta
 from urllib.parse import urlparse
 
 MARKET_STATUS_LABELS = {
@@ -39,13 +41,24 @@ MARKET_STATUS_LABELS = {
 DOCUMENTED_STATUSES = frozenset({"verified", "partial", "on_request", "not_found"})
 VALID_EXPLICIT_STATUSES = frozenset({"verified", "partial", "on_request", "not_found", "not_searched"})
 
+_TWO_LEVEL_SUFFIXES = frozenset({
+    "spb.ru", "msk.ru", "com.ru", "org.ru", "net.ru", "pp.ru", "edu.ru", "gov.ru",
+    "co.uk", "org.uk", "ac.uk", "com.ua", "org.ua", "net.ua",
+    "com.kz", "org.kz", "com.by", "com.cn", "co.jp", "com.au", "com.tr",
+})
+
+_SUPPLIER_PREFIX_RE = re.compile(
+    r"^(?:ооо|зао|оао|пао|ао|ип|тд|гк|нпо|нпф|пк|ск|фирма|компания|торговый\s+дом|группа\s+компаний)\b\s*",
+    re.IGNORECASE,
+)
+
 _URL_DOMAIN_RE = re.compile(
     r"https?://([a-zA-Z0-9а-яА-ЯёЁ-]+(?:\.[a-zA-Z0-9а-яА-ЯёЁ-]+)+)",
     re.IGNORECASE,
 )
 _BARE_DOMAIN_RE = re.compile(
     r"(?<![@/\w.-])(?:www\.)?([a-zA-Z0-9а-яА-ЯёЁ-]+(?:\.[a-zA-Z0-9а-яА-ЯёЁ-]+)*\."
-    r"(?:ru|su|rf|com|net|org|shop|pro|market|store|online|info|biz|io|by|kz|рф))(?![\w-])",
+    r"(?:ru|su|rf|com|net|org|shop|pro|market|store|online|info|biz|io|by|kz|example|рф))(?![\w-])",
     re.IGNORECASE,
 )
 
@@ -94,6 +107,18 @@ def _norm_key(s):
     return _norm_text(s).lower().replace("ё", "е")
 
 
+def _norm_supplier(s):
+    t = _norm_key(s)
+    t = re.sub(r"[«»\"'().,]", " ", t)
+    t = " ".join(t.split())
+    while True:
+        nt = _SUPPLIER_PREFIX_RE.sub("", t).strip()
+        if nt == t:
+            break
+        t = nt
+    return t
+
+
 def normalize_unit(u):
     """Normalize Russian measurement unit for compatibility checks (e.g. 'м²' == 'кв. м.')."""
     s = _norm_key(u)
@@ -102,14 +127,44 @@ def normalize_unit(u):
     return _UNIT_SYNONYMS.get(s_compact, s_compact)
 
 
+def subtract_calendar_months(dt, months=6):
+    """Subtract exact calendar months, clamping day to the last day of target month."""
+    y = dt.year
+    m = dt.month - months
+    while m <= 0:
+        m += 12
+        y -= 1
+    last_day = 31 if m == 12 else (datetime(y, m + 1, 1) - timedelta(days=1)).day
+    return datetime(y, m, min(dt.day, last_day))
+
+
 def compute_item_id(name, unit, supplier, unit_price_no_vat):
     """Deterministic 10-char hex ID for a unique aggregated registry item."""
     raw = f"{_norm_key(name)}|{_norm_key(unit)}|{_norm_key(supplier)}|{round(float(unit_price_no_vat), 2):.2f}"
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:10]
 
 
+def extract_base_domain(host):
+    """Collapse subdomains to registrable base domain (e.g. city1.shop.example -> shop.example)."""
+    raw = str(host or "").strip()
+    if "://" in raw:
+        raw = extract_url_domain(raw)
+    h = raw.lower().strip(".")
+    if h.startswith("www."):
+        h = h[4:]
+    if not h or "." not in h:
+        return ""
+    parts = [p for p in h.split(".") if p]
+    if len(parts) <= 2:
+        return ".".join(parts)
+    last_two = ".".join(parts[-2:])
+    if last_two in _TWO_LEVEL_SUFFIXES and len(parts) >= 3:
+        return ".".join(parts[-3:])
+    return last_two
+
+
 def extract_url_domain(url):
-    """Extract normalized domain (without www.) from an http(s) URL, or '' if invalid."""
+    """Extract normalized host (without www.) from an http(s) URL, or '' if invalid."""
     raw = str(url or "").strip()
     if not re.match(r"^https?://", raw, re.IGNORECASE):
         return ""
@@ -126,30 +181,40 @@ def extract_url_domain(url):
 
 
 def extract_market_domains(note):
-    """Extract unique normalized supplier domains (without www.) from a free-text market note."""
+    """Extract unique registrable supplier domains (without www./subdomains) from free-text note."""
     text = str(note or "")
     seen = set()
     domains = []
     for regex in (_URL_DOMAIN_RE, _BARE_DOMAIN_RE):
         for m in regex.finditer(text):
-            dom = m.group(1).lower().strip(".")
-            if dom.startswith("www."):
-                dom = dom[4:]
-            if dom and "." in dom and dom not in seen:
+            dom = extract_base_domain(m.group(1))
+            if dom and dom not in seen:
                 seen.add(dom)
                 domains.append(dom)
     return domains
 
 
-def _is_valid_iso_date(val):
+def _parse_iso_date(val):
     s = str(val or "").strip()
     if not re.match(r"^\d{4}-\d{2}-\d{2}$", s):
-        return False
+        return None
     try:
-        datetime.strptime(s, "%Y-%m-%d")
-        return True
+        return datetime.strptime(s, "%Y-%m-%d")
     except ValueError:
-        return False
+        return None
+
+
+def _parse_positive_finite_float(raw):
+    """Parse finite positive float, explicitly rejecting bool, NaN, inf, <=0."""
+    if isinstance(raw, bool) or raw in (None, ""):
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(val) or val <= 0:
+        return None
+    return val
 
 
 def _fmt_price(val):
@@ -165,6 +230,87 @@ def _check_slop(text, location, warnings):
                 "location": location,
                 "message": desc,
             })
+
+
+def _validate_queries_list(raw_queries, location, errors, required=False):
+    """Validate queries[] strictly as a list of meaningful non-empty strings (never a bare str!)."""
+    if raw_queries is None:
+        if required:
+            errors.append({
+                "code": "unsubstantiated_not_found",
+                "location": location,
+                "message": "статус 'not_found' требует непустой массив поисковых запросов queries[]",
+            })
+        return []
+    if not isinstance(raw_queries, list):
+        errors.append({
+            "code": "invalid_queries_type",
+            "location": location,
+            "message": f"queries должен быть массивом строк (list), получено {type(raw_queries).__name__}",
+        })
+        return []
+    cleaned = []
+    for qi, q in enumerate(raw_queries):
+        if not isinstance(q, str):
+            errors.append({
+                "code": "invalid_query_item",
+                "location": f"{location}.queries[{qi}]",
+                "message": "элемент queries[] должен быть строкой",
+            })
+            continue
+        qn = _norm_text(q)
+        if len(qn) < 3:
+            errors.append({
+                "code": "query_too_short",
+                "location": f"{location}.queries[{qi}]",
+                "message": f"поисковый запрос {qn!r} слишком короткий (нужно >= 3 символов)",
+            })
+            continue
+        cleaned.append(qn)
+    if required and not cleaned:
+        errors.append({
+            "code": "unsubstantiated_not_found",
+            "location": location,
+            "message": "статус 'not_found' требует минимум 1 осмысленный запрос в queries[]",
+        })
+    return cleaned
+
+
+def _validate_checked_date(raw_dt, audit_dt, location, errors, warnings, required=True, strict_coverage=False):
+    """Validate ISO checked_at date: format YYYY-MM-DD, not in the future, and within 6 months of audit_dt."""
+    s = str(raw_dt or "").strip()
+    if not s:
+        if required:
+            errors.append({
+                "code": "missing_date",
+                "location": location,
+                "message": "не указана дата проверки checked_at (ожидается YYYY-MM-DD)",
+            })
+        return ""
+    dt = _parse_iso_date(s)
+    if dt is None:
+        errors.append({
+            "code": "invalid_date",
+            "location": location,
+            "message": f"некорректная дата checked_at={raw_dt!r} (ожидается YYYY-MM-DD)",
+        })
+        return ""
+    if audit_dt is not None:
+        if dt > audit_dt:
+            errors.append({
+                "code": "future_date",
+                "location": location,
+                "message": f"дата проверки {s} позже даты аудита {audit_dt.strftime('%Y-%m-%d')} (будущая дата)",
+            })
+            return ""
+        min_dt = subtract_calendar_months(audit_dt, 6)
+        if dt < min_dt:
+            msg = f"дата проверки {s} старше 6 календарных месяцев от даты аудита ({audit_dt.strftime('%Y-%m-%d')})"
+            if strict_coverage:
+                errors.append({"code": "stale_date", "location": location, "message": msg})
+            else:
+                warnings.append({"code": "stale_date", "location": location, "message": msg})
+    return s
 
 
 def compute_pareto_scope(agg_list, budget_pct=0.80, min_sum_no_vat=50000.0):
@@ -263,10 +409,15 @@ def export_market_queue(agg_list, pareto_info, vat_rate, out_path, audit_date=""
     return out_path
 
 
-def validate_offer(offer, est_unit, location, allow_unit_conversion=False):
+def validate_offer(offer, est_unit, location, audit_dt=None, strict_coverage=False):
     """Validate a single structured offer dict.
 
-    Returns (clean_offer_or_None, errors, warnings).
+    Enforces:
+    - non-empty supplier & valid http(s) URL (tracks both host and registrable base_domain)
+    - finite positive price_vat (rejects NaN, inf, bool, <=0)
+    - unit compatibility with est_unit (if unit differs, requires numeric pack_qty > 0
+      to convert programmatically to estimate unit; text-only unit_conversion_note is NOT enough!)
+    - valid YYYY-MM-DD checked_at not in the future relative to audit_dt
     """
     errors = []
     warnings = []
@@ -275,51 +426,64 @@ def validate_offer(offer, est_unit, location, allow_unit_conversion=False):
 
     supplier = _norm_text(offer.get("supplier"))
     url = str(offer.get("url") or "").strip()
-    domain = extract_url_domain(url)
+    host = extract_url_domain(url)
+    base_domain = extract_base_domain(host) if host else ""
     unit = _norm_text(offer.get("unit"))
-    checked_at = str(offer.get("checked_at") or "").strip()
     raw_price = offer.get("price_vat")
-
-    price_vat = None
-    try:
-        if raw_price not in (None, ""):
-            price_vat = float(raw_price)
-    except (TypeError, ValueError):
-        price_vat = None
+    price_vat = _parse_positive_finite_float(raw_price)
 
     if not supplier:
         errors.append({"code": "offer_missing_supplier", "location": location, "message": "не указан supplier"})
-    if not domain:
+    if not base_domain:
         errors.append({"code": "offer_invalid_url", "location": location, "message": f"некорректный прямой URL ({url!r})"})
-    if price_vat is None or price_vat <= 0:
-        errors.append({"code": "offer_invalid_price", "location": location, "message": f"некорректная price_vat={raw_price!r}"})
+    if price_vat is None:
+        errors.append({"code": "offer_invalid_price", "location": location, "message": f"некорректная конечная положительная price_vat={raw_price!r}"})
+
+    checked_at = _validate_checked_date(
+        offer.get("checked_at"), audit_dt, location, errors, warnings,
+        required=True, strict_coverage=strict_coverage,
+    )
+
+    converted_price = price_vat
+    source_unit = unit
+    pack_qty = None
     if not unit:
         errors.append({"code": "offer_missing_unit", "location": location, "message": "не указана ед. изм. (unit)"})
     elif est_unit and normalize_unit(unit) != normalize_unit(est_unit):
-        if allow_unit_conversion:
+        raw_pq = offer.get("pack_qty")
+        pq = _parse_positive_finite_float(raw_pq)
+        if pq is not None and price_vat is not None:
+            pack_qty = pq
+            converted_price = round(price_vat / pq, 2)
             warnings.append({
                 "code": "offer_unit_converted",
                 "location": location,
-                "message": f"ед. изм. предложения '{unit}' != смете '{est_unit}' (указано пояснение пересчета)",
+                "message": f"цена {_fmt_price(price_vat)}/{unit} пересчитана по pack_qty={pq:g} -> {_fmt_price(converted_price)}/{est_unit}",
             })
         else:
             errors.append({
                 "code": "offer_unit_mismatch",
                 "location": location,
-                "message": f"ед. изм. предложения '{unit}' не совпадает с ед. изм. сметы '{est_unit}' (укажите unit_conversion_note или приведите цену к '{est_unit}')",
+                "message": (
+                    f"ед. изм. предложения '{unit}' не совпадает с ед. изм. сметы '{est_unit}' "
+                    f"(укажите числовой pack_qty > 0 для пересчета или приведите цену к '{est_unit}')"
+                ),
             })
-    if not _is_valid_iso_date(checked_at):
-        errors.append({"code": "offer_invalid_date", "location": location, "message": f"некорректная дата checked_at={checked_at!r} (ожидается YYYY-MM-DD)"})
 
     if errors:
         return None, errors, warnings
 
     return {
         "supplier": supplier,
+        "supplier_norm": _norm_supplier(supplier),
         "url": url,
-        "domain": domain,
-        "price_vat": round(price_vat, 2),
-        "unit": unit,
+        "domain": host,
+        "base_domain": base_domain,
+        "price_vat": round(converted_price, 2),
+        "source_price_vat": round(price_vat, 2),
+        "source_unit": source_unit,
+        "pack_qty": pack_qty,
+        "unit": est_unit or unit,
         "checked_at": checked_at,
     }, [], warnings
 
@@ -332,7 +496,15 @@ def _format_offers_note(status, offers, est_unit, extra_note="", queries=None):
     min_p, max_p = min(prices), max(prices)
     latest_dt = max(o["checked_at"] for o in offers)
     unit_lbl = est_unit or offers[0]["unit"]
-    parts = [f"{o['supplier']} — {o['url']} ({_fmt_price(o['price_vat'])})" for o in offers]
+    parts = []
+    for o in offers:
+        if o.get("pack_qty"):
+            parts.append(
+                f"{o['supplier']} — {o['url']} ({_fmt_price(o['price_vat'])}/{unit_lbl}, "
+                f"из {_fmt_price(o['source_price_vat'])}/{o['source_unit']} ÷ {o['pack_qty']:g})"
+            )
+        else:
+            parts.append(f"{o['supplier']} — {o['url']} ({_fmt_price(o['price_vat'])})")
     if status == "verified":
         rng = f"{_fmt_price(min_p)}–{_fmt_price(max_p)}" if abs(max_p - min_p) >= 0.01 else _fmt_price(min_p)
         base = f"Средняя по {len(offers)} поставщикам ({rng} руб./{unit_lbl} с НДС, {latest_dt}): {', '.join(parts)}."
@@ -351,7 +523,7 @@ def _is_v2_record(rec):
     return any(k in rec for k in ("status", "offers", "evidence_url", "evidence_urls", "queries"))
 
 
-def evaluate_market_record(rec, item, location, strict_coverage=False):
+def evaluate_market_record(rec, item, location, strict_coverage=False, audit_dt=None):
     """Validate and resolve a single item's market record (structured v2 or legacy v1).
 
     Returns dict:
@@ -392,7 +564,6 @@ def evaluate_market_record(rec, item, location, strict_coverage=False):
         raw_status = str(rec.get("status") or "").strip().lower()
         raw_offers = rec.get("offers")
         extra_note = _norm_text(rec.get("note") or rec.get("result") or "")
-        unit_conv_note = _norm_text(rec.get("unit_conversion_note") or "")
         if extra_note:
             _check_slop(extra_note, location, warnings)
 
@@ -440,40 +611,53 @@ def evaluate_market_record(rec, item, location, strict_coverage=False):
                     "message": f"статус '{raw_status}' требует непустой массив offers[] (supplier, url, price_vat, unit, checked_at)",
                 })
                 return {
-                    "status": "not_searched" if strict_coverage else raw_status,
+                    "status": "not_searched",
                     "avg_price_vat": None, "note": extra_note,
                     "offers_count": 0, "unique_domains": 0, "is_legacy": False,
                     "errors": errors, "warnings": warnings,
                 }
 
             valid_offers = []
-            seen_domains = set()
+            seen_base_domains = set()
+            seen_suppliers = set()
             for oi, off in enumerate(raw_offers):
                 clean, o_errs, o_warns = validate_offer(
                     off, est_unit, f"{location}.offers[{oi}]",
-                    allow_unit_conversion=bool(unit_conv_note),
+                    audit_dt=audit_dt, strict_coverage=strict_coverage,
                 )
                 errors.extend(o_errs)
                 warnings.extend(o_warns)
                 if clean:
-                    if clean["domain"] in seen_domains:
+                    dup_dom = clean["base_domain"] in seen_base_domains
+                    dup_sup = bool(clean["supplier_norm"]) and clean["supplier_norm"] in seen_suppliers
+                    if dup_dom:
                         errors.append({
                             "code": "duplicate_offer_domain",
                             "location": f"{location}.offers[{oi}]",
-                            "message": f"дублирующийся домен поставщика '{clean['domain']}' в пределах одной позиции",
+                            "message": f"дублирующийся базовый домен поставщика '{clean['base_domain']}' (поддомены одного сайта считаются одним продавцом)",
                         })
-                    else:
-                        seen_domains.add(clean["domain"])
+                    if dup_sup:
+                        errors.append({
+                            "code": "duplicate_offer_supplier",
+                            "location": f"{location}.offers[{oi}]",
+                            "message": f"дублирующийся продавец '{clean['supplier']}' в пределах одной позиции",
+                        })
+                    if not dup_dom and not dup_sup:
+                        seen_base_domains.add(clean["base_domain"])
+                        if clean["supplier_norm"]:
+                            seen_suppliers.add(clean["supplier_norm"])
                         valid_offers.append(clean)
 
             n_valid = len(valid_offers)
             if raw_status == "verified":
-                if n_valid < 3:
-                    errors.append({
-                        "code": "insufficient_offers",
-                        "location": location,
-                        "message": f"для статуса 'verified' требуется >=3 валидных предложения с разных доменов, получено {n_valid}",
-                    })
+                # Any offer error or <3 independent valid offers disqualifies 'verified'
+                if n_valid < 3 or errors:
+                    if n_valid < 3:
+                        errors.append({
+                            "code": "insufficient_offers",
+                            "location": location,
+                            "message": f"для статуса 'verified' требуется >=3 валидных независимых предложения, получено {n_valid}",
+                        })
                     return {
                         "status": "partial" if n_valid > 0 else "not_searched",
                         "avg_price_vat": None,
@@ -481,19 +665,16 @@ def evaluate_market_record(rec, item, location, strict_coverage=False):
                         "offers_count": n_valid, "unique_domains": n_valid, "is_legacy": False,
                         "errors": errors, "warnings": warnings,
                     }
-                # Programmatic average calculation from offers[]
+                # Programmatic average calculation from validated offers[]
                 computed_avg = round(sum(o["price_vat"] for o in valid_offers) / n_valid, 2)
                 if rec.get("avg_price_vat") not in (None, ""):
-                    try:
-                        manual_avg = float(rec["avg_price_vat"])
-                        if abs(manual_avg - computed_avg) > max(1.0, computed_avg * 0.01):
-                            warnings.append({
-                                "code": "avg_price_overridden",
-                                "location": location,
-                                "message": f"ручная avg_price_vat={manual_avg:.2f} расходится с расчетным средним {computed_avg:.2f}; использовано расчетное",
-                            })
-                    except (TypeError, ValueError):
-                        pass
+                    manual_avg = _parse_positive_finite_float(rec.get("avg_price_vat"))
+                    if manual_avg is not None and abs(manual_avg - computed_avg) > max(1.0, computed_avg * 0.01):
+                        warnings.append({
+                            "code": "avg_price_overridden",
+                            "location": location,
+                            "message": f"ручная avg_price_vat={manual_avg:.2f} расходится с расчетным средним {computed_avg:.2f}; использовано расчетное",
+                        })
                 note_full = _format_offers_note("verified", valid_offers, est_unit, extra_note)
                 return {
                     "status": "verified",
@@ -504,22 +685,22 @@ def evaluate_market_record(rec, item, location, strict_coverage=False):
                 }
 
             # raw_status == "partial"
+            queries_clean = _validate_queries_list(rec.get("queries"), location, errors, required=False)
             if n_valid == 0:
                 errors.append({
                     "code": "insufficient_offers",
                     "location": location,
                     "message": "для статуса 'partial' требуется 1–2 валидных предложения в offers[]",
                 })
-            elif n_valid >= 3:
+            elif n_valid >= 3 and not errors:
                 warnings.append({
                     "code": "partial_has_three_offers",
                     "location": location,
                     "message": f"найдено {n_valid} валидных предложений — рекомендуется сменить status на 'verified'",
                 })
-            queries_clean = [_norm_text(q) for q in (rec.get("queries") or []) if _norm_text(q)]
             note_full = _format_offers_note("partial", valid_offers, est_unit, extra_note, queries=queries_clean)
             return {
-                "status": "partial",
+                "status": "partial" if n_valid > 0 else "not_searched",
                 "avg_price_vat": None,
                 "note": note_full,
                 "offers_count": n_valid, "unique_domains": n_valid, "is_legacy": False,
@@ -530,9 +711,13 @@ def evaluate_market_record(rec, item, location, strict_coverage=False):
             urls = []
             if rec.get("evidence_url"):
                 urls.append(str(rec["evidence_url"]).strip())
-            for u in (rec.get("evidence_urls") or []):
-                if str(u or "").strip():
-                    urls.append(str(u).strip())
+            if rec.get("evidence_urls") is not None:
+                if isinstance(rec.get("evidence_urls"), list):
+                    for u in rec["evidence_urls"]:
+                        if str(u or "").strip():
+                            urls.append(str(u).strip())
+                else:
+                    errors.append({"code": "invalid_evidence_urls", "location": location, "message": "evidence_urls должен быть массивом URL"})
             valid_urls = [u for u in urls if extract_url_domain(u)]
             if not valid_urls:
                 errors.append({
@@ -540,10 +725,11 @@ def evaluate_market_record(rec, item, location, strict_coverage=False):
                     "location": location,
                     "message": "статус 'on_request' требует подтверждающую прямую ссылку evidence_url (http(s)://...)",
                 })
-            checked_at = str(rec.get("checked_at") or "").strip()
-            if checked_at and not _is_valid_iso_date(checked_at):
-                warnings.append({"code": "invalid_date", "location": location, "message": f"некорректная дата checked_at={checked_at!r}"})
-            dt_part = f", {checked_at}" if _is_valid_iso_date(checked_at) else ""
+            checked_at = _validate_checked_date(
+                rec.get("checked_at"), audit_dt, location, errors, warnings,
+                required=False, strict_coverage=strict_coverage,
+            )
+            dt_part = f", {checked_at}" if checked_at else ""
             url_part = ", ".join(valid_urls) if valid_urls else "ссылка не указана"
             note_full = (
                 f"Цена по запросу ({extra_note}; подтверждение: {url_part}{dt_part})."
@@ -551,32 +737,31 @@ def evaluate_market_record(rec, item, location, strict_coverage=False):
                 else f"Цена по запросу (подтверждение: {url_part}{dt_part})."
             )
             return {
-                "status": "on_request", "avg_price_vat": None, "note": note_full,
-                "offers_count": 0, "unique_domains": len({extract_url_domain(u) for u in valid_urls}),
+                "status": "on_request" if not errors else "not_searched",
+                "avg_price_vat": None, "note": note_full,
+                "offers_count": 0, "unique_domains": len({extract_base_domain(extract_url_domain(u)) for u in valid_urls}),
                 "is_legacy": False, "errors": errors, "warnings": warnings,
             }
 
         if raw_status == "not_found":
-            queries_clean = [_norm_text(q) for q in (rec.get("queries") or []) if _norm_text(q)]
-            checked_at = str(rec.get("checked_at") or "").strip()
-            if not queries_clean:
+            queries_clean = _validate_queries_list(rec.get("queries"), location, errors, required=True)
+            checked_at = _validate_checked_date(
+                rec.get("checked_at"), audit_dt, location, errors, warnings,
+                required=True, strict_coverage=strict_coverage,
+            )
+            if not extra_note:
                 errors.append({
                     "code": "unsubstantiated_not_found",
                     "location": location,
-                    "message": "статус 'not_found' требует непустой список поисковых запросов queries[]",
+                    "message": "статус 'not_found' требует фиксации результата поиска (note/result) одновременно с queries[] и checked_at",
                 })
-            if not extra_note and not _is_valid_iso_date(checked_at):
-                errors.append({
-                    "code": "unsubstantiated_not_found",
-                    "location": location,
-                    "message": "статус 'not_found' требует фиксации результата поиска (note/result) или даты checked_at",
-                })
-            dt_part = f"; дата: {checked_at}" if _is_valid_iso_date(checked_at) else ""
+            dt_part = f"; дата: {checked_at}" if checked_at else ""
             res_part = f"; результат: {extra_note}" if extra_note else ""
             q_part = "; ".join(queries_clean) if queries_clean else "не указаны"
             note_full = f"Цена не найдена (запросы: {q_part}{res_part}{dt_part})."
             return {
-                "status": "not_found", "avg_price_vat": None, "note": note_full,
+                "status": "not_found" if not errors else "not_searched",
+                "avg_price_vat": None, "note": note_full,
                 "offers_count": 0, "unique_domains": 0, "is_legacy": False,
                 "errors": errors, "warnings": warnings,
             }
@@ -599,17 +784,9 @@ def evaluate_market_record(rec, item, location, strict_coverage=False):
     if note:
         _check_slop(note, location, warnings)
     if raw_avg not in (None, "", 0, 0.0):
-        try:
-            avg_val = float(raw_avg)
-        except (TypeError, ValueError):
+        avg_val = _parse_positive_finite_float(raw_avg)
+        if avg_val is None:
             errors.append({"code": "invalid_price", "location": location, "message": f"некорректная avg_price_vat={raw_avg!r}"})
-            return {
-                "status": "not_searched", "avg_price_vat": None, "note": note,
-                "offers_count": 0, "unique_domains": 0, "is_legacy": True,
-                "errors": errors, "warnings": warnings,
-            }
-        if avg_val <= 0:
-            errors.append({"code": "invalid_price", "location": location, "message": f"неположительная avg_price_vat={raw_avg!r}"})
             return {
                 "status": "not_searched", "avg_price_vat": None, "note": note,
                 "offers_count": 0, "unique_domains": 0, "is_legacy": True,
@@ -625,6 +802,15 @@ def evaluate_market_record(rec, item, location, strict_coverage=False):
                 "domains": doms,
                 "message": f"найдено {len(doms)} уник. доменов из 3 требуемых ({', '.join(doms) if doms else 'нет ссылок'})",
             })
+        # NEVER award 'verified' or pass avg_price_vat to Excel when evidence has errors (W28)
+        if errors:
+            return {
+                "status": "partial" if len(doms) > 0 else "not_searched",
+                "avg_price_vat": None,
+                "note": note,
+                "offers_count": len(doms), "unique_domains": len(doms), "is_legacy": True,
+                "errors": errors, "warnings": warnings,
+            }
         return {
             "status": "verified", "avg_price_vat": round(avg_val, 2), "note": note,
             "offers_count": len(doms), "unique_domains": len(doms), "is_legacy": True,
@@ -641,17 +827,18 @@ def evaluate_market_record(rec, item, location, strict_coverage=False):
     }
 
 
-def validate_market_json(mj):
-    """Standalone pre-validation of market_prices.json (v1 & v2). Kept for unit tests & quick checks."""
+def validate_market_json(mj, audit_date=""):
+    """Standalone pre-validation of market_prices.json (v1 & v2)."""
     errors = []
     warnings = []
     checked_priced = 0
     valid_priced = 0
+    audit_dt = _parse_iso_date(audit_date) if audit_date else None
 
     def _check_entry(loc, entry):
         nonlocal checked_priced, valid_priced
         if isinstance(entry, dict) and _is_v2_record(entry):
-            res = evaluate_market_record(entry, {"unit": ""}, loc, strict_coverage=False)
+            res = evaluate_market_record(entry, {"unit": ""}, loc, strict_coverage=False, audit_dt=audit_dt)
             errors.extend(res["errors"])
             warnings.extend(res["warnings"])
             if str(entry.get("status") or "").lower() == "verified" or (
@@ -667,10 +854,7 @@ def validate_market_json(mj):
         avg_p = entry.get("avg_price_vat")
         if avg_p in (None, "", 0, 0.0):
             return
-        try:
-            if float(avg_p) <= 0:
-                return
-        except (TypeError, ValueError):
+        if _parse_positive_finite_float(avg_p) is None:
             errors.append({"code": "invalid_price", "location": loc, "message": f"некорректная avg_price_vat={avg_p!r}"})
             return
 
@@ -735,20 +919,16 @@ def reconcile_market_coverage(
     minor_note="",
     strict_coverage=False,
     strict_market=False,
+    audit_date="",
 ):
     """Post-registry reconciliation of every item in agg_list against market_prices.json.
 
     Must run AFTER agg_list is completely built and sorted.
-    Returns dict:
-        per_item: dict[int, dict]  (1-based idx -> resolved status/avg_price_vat/note/...)
-        errors: list[dict]         (blocking errors)
-        warnings: list[dict]       (non-blocking warnings)
-        missing_in_scope: list[dict] (items needing follow-up)
-        summary: dict              (counts, sums, coverage_pct, release_allowed, ...)
     """
     errors = []
     warnings = []
     mj = mj or {}
+    audit_dt = _parse_iso_date(audit_date) if audit_date else datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
 
     # Ensure every item has a deterministic item_id
     by_id_to_idx = {}
@@ -761,6 +941,38 @@ def reconcile_market_coverage(
         by_id_to_idx[iid] = idx
         nk = _norm_key(item["name"])
         by_name_to_idxs.setdefault(nk, []).append(idx)
+
+    # Empty registry protection (W18): NEVER claim 100% coverage on 0/0!
+    if len(agg_list) == 0:
+        if market_scope != "none" and (strict_coverage or strict_market):
+            errors.append({
+                "code": "empty_registry",
+                "location": "registry",
+                "message": "в исходных ЛСР не найдено ни одной распознанной позиции ТЦ (0/0 — подтверждение полноты невозможно)",
+            })
+        return {
+            "per_item": {},
+            "errors": errors,
+            "warnings": warnings,
+            "missing_in_scope": [],
+            "summary": {
+                "market_scope": market_scope,
+                "empty_registry": True,
+                "total_items": 0,
+                "scope_items": 0,
+                "total_budget": 0.0,
+                "scope_budget": 0.0,
+                "documented_in_scope": 0,
+                "documented_sum": 0.0,
+                "remaining_in_scope": 0,
+                "coverage_pct": 0.0,
+                "status_counts": {},
+                "status_sums": {},
+                "release_allowed": (market_scope == "none" and not strict_coverage),
+                "checked_priced": 0,
+                "valid_priced": 0,
+            },
+        }
 
     # Shortcut for market_scope == "none"
     if market_scope == "none":
@@ -784,11 +996,13 @@ def reconcile_market_coverage(
             "missing_in_scope": [],
             "summary": {
                 "market_scope": "none",
+                "empty_registry": False,
                 "total_items": len(agg_list),
                 "scope_items": 0,
                 "total_budget": total_budget,
                 "scope_budget": 0.0,
                 "documented_in_scope": 0,
+                "documented_sum": 0.0,
                 "remaining_in_scope": 0,
                 "coverage_pct": 0.0,
                 "status_counts": {"skipped_by_mode": len(agg_list)},
@@ -817,7 +1031,7 @@ def reconcile_market_coverage(
                 else:
                     _check_slop(rn, f"bespoke_rules[{bi}]", warnings)
 
-    # Map all explicit records to 1-based registry idx, detecting duplicates & dangling entries
+    # Map all explicit records to 1-based registry idx, detecting duplicates, dangling entries & mismatches
     matched_records = {}  # idx -> (location, rec)
 
     def _register(idx, loc, rec):
@@ -829,6 +1043,25 @@ def reconcile_market_coverage(
                 "message": f"дублирующаяся запись для поз. {idx} (id={agg_list[idx - 1]['item_id']}); ранее задана в {prev_loc}",
             })
             return
+        # Consistency check if rec explicitly supplies name or unit alongside item_id/pos (M07)
+        if isinstance(rec, dict):
+            item_ref = agg_list[idx - 1]
+            rec_name = _norm_text(rec.get("name"))
+            if rec_name and _norm_key(rec_name) != _norm_key(item_ref["name"]):
+                errors.append({
+                    "code": "name_mismatch",
+                    "location": loc,
+                    "message": f"наименование в market_prices.json ({rec_name!r}) не совпадает с реестром ({item_ref['name']!r})",
+                })
+                return
+            rec_unit = _norm_text(rec.get("unit"))
+            if rec_unit and item_ref.get("unit") and normalize_unit(rec_unit) != normalize_unit(item_ref["unit"]):
+                errors.append({
+                    "code": "unit_mismatch",
+                    "location": loc,
+                    "message": f"ед. изм. в записи ({rec_unit!r}) не совпадает с реестром ({item_ref['unit']!r})",
+                })
+                return
         matched_records[idx] = (loc, rec)
 
     # 1) Structured items[]
@@ -840,6 +1073,15 @@ def reconcile_market_coverage(
         pos_raw = rec.get("pos")
         name_raw = _norm_text(rec.get("name"))
         loc = f"items[{iid or pos_raw or i}]"
+
+        # Under --strict-coverage, require explicit item_id from queue (blocks pos-only M07!)
+        if strict_coverage and not iid:
+            errors.append({
+                "code": "missing_item_id",
+                "location": loc,
+                "message": "в режиме --strict-coverage каждая запись items[] обязана содержать уникальный item_id из актуальной очереди",
+            })
+            continue
 
         idx_from_id = by_id_to_idx.get(iid) if iid else None
         idx_from_pos = None
@@ -888,45 +1130,68 @@ def reconcile_market_coverage(
             continue
         _register(idx, loc, rec)
 
-    # 3) Legacy by_pos{}
-    for k, rec in (mj.get("by_pos") or {}).items():
-        loc = f"by_pos[{k}]"
-        try:
-            p_int = int(k)
-        except (TypeError, ValueError):
-            errors.append({"code": "invalid_pos", "location": loc, "message": f"некорректный ключ позиции {k!r}"})
-            continue
-        if not (1 <= p_int <= len(agg_list)):
-            msg = f"позиция {p_int} вне реестра (1..{len(agg_list)})"
-            (errors if strict_coverage else warnings).append({"code": "dangling_entry", "location": loc, "message": msg})
-            continue
-        _register(p_int, loc, rec)
+    # 3) Legacy by_pos{} — forbidden under --strict-coverage (require unique item_id!)
+    if mj.get("by_pos"):
+        if strict_coverage:
+            errors.append({
+                "code": "legacy_key_forbidden",
+                "location": "by_pos",
+                "message": "в режиме --strict-coverage запрещен раздел by_pos (используйте items[] или by_id{} с уникальным item_id)",
+            })
+        else:
+            for k, rec in (mj.get("by_pos") or {}).items():
+                loc = f"by_pos[{k}]"
+                try:
+                    p_int = int(k)
+                except (TypeError, ValueError):
+                    errors.append({"code": "invalid_pos", "location": loc, "message": f"некорректный ключ позиции {k!r}"})
+                    continue
+                if not (1 <= p_int <= len(agg_list)):
+                    warnings.append({"code": "dangling_entry", "location": loc, "message": f"позиция {p_int} вне реестра (1..{len(agg_list)})"})
+                    continue
+                _register(p_int, loc, rec)
 
-    # 4) Legacy by_name{}
-    for raw_name, rec in (mj.get("by_name") or {}).items():
-        loc = f"by_name[{raw_name}]"
-        cands = by_name_to_idxs.get(_norm_key(raw_name)) or []
-        if not cands:
-            msg = f"позиция {raw_name!r} не найдена в реестре"
-            (errors if strict_coverage else warnings).append({"code": "dangling_entry", "location": loc, "message": msg})
-            continue
-        for c_idx in cands:
-            if c_idx not in matched_records:
-                _register(c_idx, loc, rec)
+    # 4) Legacy by_name{} — forbidden under --strict-coverage (prevents M01/W27 multi-match!)
+    if mj.get("by_name"):
+        if strict_coverage:
+            errors.append({
+                "code": "legacy_key_forbidden",
+                "location": "by_name",
+                "message": "в режиме --strict-coverage запрещен раздел by_name (одно наименование не может закрывать разные позиции; используйте уникальные item_id в items[] / by_id{})",
+            })
+        else:
+            for raw_name, rec in (mj.get("by_name") or {}).items():
+                loc = f"by_name[{raw_name}]"
+                cands = by_name_to_idxs.get(_norm_key(raw_name)) or []
+                if not cands:
+                    warnings.append({"code": "dangling_entry", "location": loc, "message": f"позиция {raw_name!r} не найдена в реестре"})
+                    continue
+                if len(cands) > 1:
+                    warnings.append({"code": "ambiguous_by_name", "location": loc, "message": f"by_name[{raw_name!r}] совпало с {len(cands)} разными позициями; перейдите на item_id"})
+                for c_idx in cands:
+                    if c_idx not in matched_records:
+                        _register(c_idx, loc, rec)
 
     # 5) Legacy unverified_by_pos{}
-    for k, note_val in (mj.get("unverified_by_pos") or {}).items():
-        loc = f"unverified_by_pos[{k}]"
-        try:
-            p_int = int(k)
-        except (TypeError, ValueError):
-            errors.append({"code": "invalid_pos", "location": loc, "message": f"некорректный ключ позиции {k!r}"})
-            continue
-        if not (1 <= p_int <= len(agg_list)):
-            msg = f"позиция {p_int} вне реестра (1..{len(agg_list)})"
-            (errors if strict_coverage else warnings).append({"code": "dangling_entry", "location": loc, "message": msg})
-            continue
-        _register(p_int, loc, note_val)
+    if mj.get("unverified_by_pos"):
+        if strict_coverage:
+            errors.append({
+                "code": "legacy_key_forbidden",
+                "location": "unverified_by_pos",
+                "message": "в режиме --strict-coverage запрещен раздел unverified_by_pos (используйте items[] с status='on_request'/'not_found' и evidence_url/queries)",
+            })
+        else:
+            for k, note_val in (mj.get("unverified_by_pos") or {}).items():
+                loc = f"unverified_by_pos[{k}]"
+                try:
+                    p_int = int(k)
+                except (TypeError, ValueError):
+                    errors.append({"code": "invalid_pos", "location": loc, "message": f"некорректный ключ позиции {k!r}"})
+                    continue
+                if not (1 <= p_int <= len(agg_list)):
+                    warnings.append({"code": "dangling_entry", "location": loc, "message": f"позиция {p_int} вне реестра (1..{len(agg_list)})"})
+                    continue
+                _register(p_int, loc, note_val)
 
     # Evaluate every position in agg_list
     per_item = {}
@@ -935,6 +1200,7 @@ def reconcile_market_coverage(
     status_sums = {}
     total_budget = 0.0
     scope_budget = 0.0
+    documented_sum = 0.0
     scope_items = 0
     documented_in_scope = 0
     remaining_in_scope = 0
@@ -952,7 +1218,7 @@ def reconcile_market_coverage(
 
         if idx in matched_records:
             loc, rec = matched_records[idx]
-            res = evaluate_market_record(rec, item, loc, strict_coverage=strict_coverage)
+            res = evaluate_market_record(rec, item, loc, strict_coverage=strict_coverage, audit_dt=audit_dt)
             errors.extend(res["errors"])
             warnings.extend(res["warnings"])
 
@@ -969,6 +1235,7 @@ def reconcile_market_coverage(
             if in_scope:
                 if st in DOCUMENTED_STATUSES and not res["errors"]:
                     documented_in_scope += 1
+                    documented_sum += tot
                 else:
                     remaining_in_scope += 1
                     reason = "; ".join(e["message"] for e in res["errors"]) if res["errors"] else "статус 'not_searched'"
@@ -1017,6 +1284,7 @@ def reconcile_market_coverage(
                 st = "on_request"
                 if in_scope:
                     documented_in_scope += 1
+                    documented_sum += tot
                 per_item[idx] = {
                     "status": st,
                     "status_label": MARKET_STATUS_LABELS[st],
@@ -1028,7 +1296,6 @@ def reconcile_market_coverage(
                     "is_legacy": True,
                 }
             elif in_scope:
-                # MISSED POSITION INSIDE ACTIVE SCOPE -> NEVER label as minor <50k!
                 st = "not_searched"
                 remaining_in_scope += 1
                 missing_in_scope.append({
@@ -1062,7 +1329,6 @@ def reconcile_market_coverage(
                     "is_legacy": False,
                 }
             else:
-                # Outside Pareto cutoff in pareto mode
                 st = "outside_pareto"
                 per_item[idx] = {
                     "status": st,
@@ -1080,7 +1346,7 @@ def reconcile_market_coverage(
         status_sums[st_final] = status_sums.get(st_final, 0.0) + tot
 
     coverage_pct = (documented_in_scope / scope_items * 100.0) if scope_items > 0 else 0.0
-    release_allowed = (len(errors) == 0) and (remaining_in_scope == 0)
+    release_allowed = (scope_items > 0) and (len(errors) == 0) and (remaining_in_scope == 0)
 
     return {
         "per_item": per_item,
@@ -1089,11 +1355,13 @@ def reconcile_market_coverage(
         "missing_in_scope": missing_in_scope,
         "summary": {
             "market_scope": market_scope,
+            "empty_registry": False,
             "total_items": len(agg_list),
             "scope_items": scope_items,
             "total_budget": total_budget,
             "scope_budget": scope_budget,
             "documented_in_scope": documented_in_scope,
+            "documented_sum": documented_sum,
             "remaining_in_scope": remaining_in_scope,
             "coverage_pct": coverage_pct,
             "status_counts": status_counts,
