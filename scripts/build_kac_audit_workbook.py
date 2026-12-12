@@ -32,6 +32,161 @@ def norm_key(s):
     return norm_text(s).lower().replace("ё", "е")
 
 
+_URL_DOMAIN_RE = re.compile(
+    r"https?://([a-zA-Z0-9а-яА-ЯёЁ-]+(?:\.[a-zA-Z0-9а-яА-ЯёЁ-]+)+)",
+    re.IGNORECASE,
+)
+_BARE_DOMAIN_RE = re.compile(
+    r"(?<![@/\w.-])(?:www\.)?([a-zA-Z0-9а-яА-ЯёЁ-]+(?:\.[a-zA-Z0-9а-яА-ЯёЁ-]+)*\."
+    r"(?:ru|su|rf|com|net|org|shop|pro|market|store|online|info|biz|io|by|kz|рф))(?![\w-])",
+    re.IGNORECASE,
+)
+_MARKET_SLOP_PATTERNS = [
+    (re.compile(r"по\s+данным\s+открыт(?:ых|ым)\s+(?:источник|интернет-магазин|площадк)", re.IGNORECASE),
+     "обезличенная ссылка «по данным открытых источников/магазинов»"),
+    (re.compile(r"по\s+открытым\s+данным|по\s+данным\s+рынка", re.IGNORECASE),
+     "обезличенная ссылка «по открытым данным / данным рынка»"),
+    (re.compile(r"требуется\s+дополнительн(?:ый|ая)\s+(?:анализ|проработка)", re.IGNORECASE),
+     "размытая формулировка «требуется дополнительный анализ/проработка»"),
+    (re.compile(r"не\s+удалось\s+найти\s+достаточно\s+информации", re.IGNORECASE),
+     "размытая формулировка без числа найденных открытых цен"),
+    (re.compile(r"(?:цена\s+)?представляется\s+(?:завышенн|заниженн|адекватн)", re.IGNORECASE),
+     "размытая оценка «представляется завышенной/адекватной»"),
+    (re.compile(r"в\s+целом\s+(?:соответствует|в\s+рынке|адекватн)", re.IGNORECASE),
+     "размытая оценка «в целом соответствует/в рынке»"),
+    (re.compile(r"в\s+текущих\s+рыночных\s+условиях", re.IGNORECASE),
+     "водная вводная «в текущих рыночных условиях»"),
+]
+
+
+def extract_market_domains(note):
+    """Extract unique normalized supplier domains (without www.) from a market note."""
+    text = str(note or "")
+    seen = set()
+    domains = []
+    for regex in (_URL_DOMAIN_RE, _BARE_DOMAIN_RE):
+        for m in regex.finditer(text):
+            dom = m.group(1).lower().strip(".")
+            if dom.startswith("www."):
+                dom = dom[4:]
+            if dom and "." in dom and dom not in seen:
+                seen.add(dom)
+                domains.append(dom)
+    return domains
+
+
+def validate_market_json(mj):
+    """Validate market_prices.json for >=3 independent supplier domains and anti-slop hygiene.
+
+    Returns dict with keys: checked_priced, valid_priced, errors, warnings.
+    """
+    errors = []
+    warnings = []
+    checked_priced = 0
+    valid_priced = 0
+
+    def _check_priced(section_name, key, entry):
+        nonlocal checked_priced, valid_priced
+        if not isinstance(entry, dict):
+            return
+        avg_p = entry.get("avg_price_vat")
+        if avg_p in (None, "", 0, 0.0):
+            return
+        try:
+            if float(avg_p) <= 0:
+                return
+        except (TypeError, ValueError):
+            errors.append({
+                "code": "invalid_price",
+                "location": f"{section_name}[{key}]",
+                "message": f"некорректная avg_price_vat={avg_p!r}",
+            })
+            return
+
+        checked_priced += 1
+        note = str(entry.get("note") or "").strip()
+        domains = extract_market_domains(note)
+        entry_ok = True
+        if not note:
+            entry_ok = False
+            errors.append({
+                "code": "empty_note",
+                "location": f"{section_name}[{key}]",
+                "domains": [],
+                "message": "пустое примечание при заданной рыночной цене avg_price_vat",
+            })
+        elif len(domains) < 3:
+            entry_ok = False
+            errors.append({
+                "code": "insufficient_sources",
+                "location": f"{section_name}[{key}]",
+                "domains": domains,
+                "message": (
+                    f"найдено {len(domains)} уник. доменов из 3 требуемых "
+                    f"({', '.join(domains) if domains else 'нет ссылок'})"
+                ),
+            })
+
+        for pat, desc in _MARKET_SLOP_PATTERNS:
+            if pat.search(note):
+                warnings.append({
+                    "code": "vague_slop",
+                    "location": f"{section_name}[{key}]",
+                    "message": desc,
+                })
+
+        if entry_ok:
+            valid_priced += 1
+
+    for k, v in (mj.get("by_pos") or {}).items():
+        _check_priced("by_pos", k, v)
+    for k, v in (mj.get("by_name") or {}).items():
+        _check_priced("by_name", k, v)
+
+    for k, note_val in (mj.get("unverified_by_pos") or {}).items():
+        note = str(note_val or "").strip()
+        if not note:
+            warnings.append({
+                "code": "empty_unverified_note",
+                "location": f"unverified_by_pos[{k}]",
+                "message": "пустая причина непроверки",
+            })
+        else:
+            for pat, desc in _MARKET_SLOP_PATTERNS:
+                if pat.search(note):
+                    warnings.append({
+                        "code": "vague_slop",
+                        "location": f"unverified_by_pos[{k}]",
+                        "message": desc,
+                    })
+
+    for idx, rule in enumerate(mj.get("bespoke_rules") or []):
+        if not isinstance(rule, dict):
+            continue
+        note = str(rule.get("note") or "").strip()
+        if not note:
+            warnings.append({
+                "code": "empty_bespoke_note",
+                "location": f"bespoke_rules[{idx}]",
+                "message": "пустое пояснение в bespoke_rules",
+            })
+        else:
+            for pat, desc in _MARKET_SLOP_PATTERNS:
+                if pat.search(note):
+                    warnings.append({
+                        "code": "vague_slop",
+                        "location": f"bespoke_rules[{idx}]",
+                        "message": desc,
+                    })
+
+    return {
+        "checked_priced": checked_priced,
+        "valid_priced": valid_priced,
+        "errors": errors,
+        "warnings": warnings,
+    }
+
+
 _LATIN_TO_CYR_HOMOGLYPHS = str.maketrans({
     "a": "а", "b": "в", "c": "с", "e": "е", "h": "н",
     "k": "к", "m": "м", "o": "о", "p": "р", "t": "т",
@@ -647,6 +802,8 @@ def main():
     p.add_argument("--kac-dir", required=True, help="Folder containing KAC .xlsx files")
     p.add_argument("--pdf-index", default="", help="Optional pdf_index.json from extract_pdfs.py")
     p.add_argument("--market-json", default="", help="Optional market_prices.json with >=3 supplier open prices")
+    p.add_argument("--strict-market", action="store_true",
+                   help="Fail with exit code 2 if any priced entry in --market-json has <3 unique supplier domains or empty note")
     p.add_argument("--local-regions", default="санкт-петербург,ленинградск,гатчина,всеволожск,колпино,пушкин,мурино,шушары",
                    help="Comma-separated local region/city tokens matching construction site")
     p.add_argument("--region-label", default="СПб/ЛО", help="Short display label for construction region")
@@ -681,9 +838,33 @@ def main():
     market_by_pos, market_by_name, unverified_by_pos = {}, {}, {}
     bespoke_sups, bespoke_rules = set(), []
     minor_note = "Не проверено (мелкие комплектующие <50 тыс. руб. / нет 3 точных открытых совпадений, оставлено без заливки)"
+    market_val_report = None
     if args.market_json and os.path.exists(args.market_json):
         with open(args.market_json, encoding="utf-8") as f:
             mj = json.load(f)
+        market_val_report = validate_market_json(mj)
+        if market_val_report["errors"] or market_val_report["warnings"]:
+            print(
+                f"[market-validator] {args.market_json}: "
+                f"{market_val_report['valid_priced']}/{market_val_report['checked_priced']} поз. с >=3 доменами; "
+                f"ошибок: {len(market_val_report['errors'])}, предупреждений: {len(market_val_report['warnings'])}",
+                file=sys.stderr,
+            )
+            for item in market_val_report["errors"][:15]:
+                print(f"  [ERROR] {item['location']}: {item['message']}", file=sys.stderr)
+            if len(market_val_report["errors"]) > 15:
+                print(f"  ... и еще {len(market_val_report['errors']) - 15} ошибок", file=sys.stderr)
+            for item in market_val_report["warnings"][:10]:
+                print(f"  [WARN]  {item['location']}: {item['message']}", file=sys.stderr)
+            if len(market_val_report["warnings"]) > 10:
+                print(f"  ... и еще {len(market_val_report['warnings']) - 10} предупреждений", file=sys.stderr)
+            if args.strict_market and market_val_report["errors"]:
+                print(
+                    "[market-validator] Прервано из-за --strict-market: "
+                    "добавьте >=3 уникальных домена поставщиков в примечания либо перенесите позиции в unverified_by_pos.",
+                    file=sys.stderr,
+                )
+                sys.exit(2)
         market_by_pos = {int(k): v for k, v in mj.get("by_pos", {}).items()}
         market_by_name = {norm_key(k): v for k, v in mj.get("by_name", {}).items()}
         unverified_by_pos = {int(k): v for k, v in mj.get("unverified_by_pos", {}).items()}
@@ -869,7 +1050,7 @@ def main():
                 "ch9": "Нет (нет КАЦ)", "ch10": "Нет (нет КАЦ)", "ch11": "Нет (шифр не привязан к КАЦ)",
                 "status": "❌ Критическая ошибка",
                 "issues": "[КАЦ] Позиция отсутствует в таблицах КАЦ (нет обосновывающего документа).",
-                "recs": "Включить позицию в таблицу КАЦ, приложить 3 КП и присвоить корректный шифр ТЦ по 421/пр."
+                "recs": "[Сметчик] Включить позицию в таблицу КАЦ, приложить 3 КП от разных ИНН и присвоить шифр ТЦ по 421/пр."
             }
 
         kac_ref = f"{kac['kac_short']} / поз. {kac['kac_num']}"
@@ -894,47 +1075,48 @@ def main():
             ch1 = "Замечание (Счет - проверить оферту)"
             warn = True
             issues.append("[п.1 Вид документа] Приложен Счет вместо КП/прайс-листа.")
-            recs.append("Подтвердить статус счета-оферты либо заменить на КП.")
+            recs.append("[Сметчик] Подтвердить статус счета-оферты либо запросить у поставщика КП.")
         else:
             ch1 = f"Замечание ({raw_dtype or 'вид не указан'})"
             warn = True
             issues.append("[п.1 Вид документа] Не определен вид обосновывающего документа.")
-            recs.append("Указать вид документа (КП / прейскурант) по п. 14 421/пр.")
+            recs.append("[Сметчик] Указать вид документа (КП / прейскурант) в ст. 32 КАЦ по п. 14 421/пр.")
 
         # ЧЛ-2: Заверение
         if not pdf_idx:
             ch2 = "Требует виз. проверки (PDF не индексированы)"
             warn = True
+            recs.append("[Сметчик] Проиндексировать файлы КП (PDF) и проверить наличие подписи и печати.")
         elif not pdf_info["found"]:
             if pdf_matcher.has_bookmarkless_bundle(kac["pdf_file"]):
                 target_lbl = kac["pdf_file"] or "сборнике PDF"
                 ch2 = f"Требует виз. проверки (в {target_lbl} нет закладок)"
                 warn = True
                 issues.append(f"[п.1 Заверение] В {target_lbl} нет закладок для автосопоставления.")
-                recs.append(f"Проверить подпись и печать в {target_lbl} визуально.")
+                recs.append(f"[Сметчик] Проверить подпись и печать в {target_lbl} визуально.")
             else:
                 ch2 = "Нет (документ не найден в PDF)"
                 crit = True
                 issues.append(f"[п.1 Заверение] Документ '{doc_file}' не найден в {kac['pdf_file'] or 'PDF'}.")
-                recs.append("Приложить скан подписанного КП в сборник или папку PDF.")
+                recs.append("[Сметчик] Приложить скан подписанного КП в сборник или папку PDF.")
         elif pdf_info["blue_px_max"] >= 350:
             ch2 = f"Да (печать/подпись в PDF, {pdf_info['pages_str']})"
         elif raw_dtype == "Прейскурант":
             ch2 = f"Замечание (прайс-лист без печати, {pdf_info['pages_str']})"
             warn = True
             issues.append(f"[п.1 Заверение] Прейскурант ({pdf_info['pages_str']}) без печати (проверить URL и дату).")
-            recs.append("Убедиться, что на скриншоте прейскуранта видны URL-адрес и дата выгрузки.")
+            recs.append("[Сметчик] Проверить наличие URL-адреса и даты выгрузки на скриншоте прейскуранта.")
         elif pdf_info["is_scan_only"] or pdf_info.get("is_ocr"):
             scan_lbl = "ч/б скан, OCR" if pdf_info.get("is_ocr") else "ч/б скан"
             ch2 = f"Требует виз. проверки ({scan_lbl}, {pdf_info['pages_str']})"
             warn = True
             issues.append(f"[п.1 Заверение] Ч/б скан ({pdf_info['pages_str']}), требуется визуальная проверка.")
-            recs.append("Проверить наличие подписи и печати на скане визуально.")
+            recs.append("[Сметчик] Проверить наличие подписи и печати на ч/б скане визуально.")
         else:
             ch2 = f"Нет (в PDF без печати/подписи, {pdf_info['pages_str']})"
             crit = True
             issues.append(f"[п.1 Заверение] В PDF ({pdf_info['pages_str']}) не обнаружены печать и подпись.")
-            recs.append("Запросить у поставщика скан КП с подписью и печатью.")
+            recs.append("[Поставщик] Предоставить скан КП с подписью и печатью.")
 
         # ЧЛ-3: Дата <= 6 мес.
         dt_str = ""
@@ -952,22 +1134,23 @@ def main():
                     ch3 = f"Нет (старше 6 мес.: {dt_str})"
                     crit = True
                     issues.append(f"[п.1 Срок действия] Документ от {dt_str} старше 6 мес.")
-                    recs.append("Обновить КП актуальной датой (не старше 6 мес.).")
+                    recs.append("[Поставщик] Обновить КП актуальной датой (не старше 6 мес.).")
                 elif q_end_dt and dt_obj > q_end_dt:
                     ch3 = f"Да, но > {quarter_label} ({dt_str} без индексации)"
                     warn = True
                     issues.append(f"[п.1 Срок действия] Дата КП ({dt_str}) позже уровня цен сметы ({quarter_label}) без обратного индекса.")
-                    recs.append(f"Применить индекс фактической инфляции к {quarter_label} либо привести уровень цен.")
+                    recs.append(f"[Сметчик] Применить индекс фактической инфляции к {quarter_label} либо привести уровень цен.")
                 else:
                     ch3 = f"Да ({dt_str})"
             except ValueError:
                 ch3 = f"Ошибка даты ({dt_str} не существует)"
                 crit = True
                 issues.append(f"[п.1 Срок действия] Несуществующая дата '{dt_str}' в КАЦ.")
-                recs.append("Исправить дату документа в КАЦ и шифре ТЦ по фактическому КП.")
+                recs.append("[Сметчик] Исправить дату документа в КАЦ и шифре ТЦ по фактическому КП.")
         else:
             ch3 = f"Замечание (дата: {kac['date_col'] or 'не указана'})"
             warn = True
+            recs.append("[Сметчик] Указать дату составления документа в гр. 9 КАЦ и шифре ТЦ.")
 
         # ЧЛ-4: Текущая цена
         u_pd = kac["unit_pd"].lower().rstrip(".")
@@ -976,12 +1159,12 @@ def main():
             ch4 = f"Критично (аномальная цена {lsr_price:,.0f} руб./{kac['unit_pd']})"
             crit = True
             issues.append(f"[п.1/п.2 Цена] Аномальная цена {lsr_price:,.2f} руб./{kac['unit_pd']} при несовпадении ед. изм.")
-            recs.append("Сверить цену с КП PDF и ввести корректную цену за ед. ПД / коэффициент пересчета.")
+            recs.append("[Сметчик] Сверить цену с КП PDF и ввести корректную цену за ед. ПД / коэффициент пересчета в гр. 11.")
         elif pdf_info["found"] and pdf_info["has_fx"]:
             ch4 = "Замечание (упомянута валюта в КП)"
             warn = True
             issues.append("[п.1 Уровень цен] В тексте КП упомянута иностранная валюта.")
-            recs.append("Проверить фиксацию цены в рублях на дату КП.")
+            recs.append("[Сметчик] Проверить фиксацию цены в рублях на дату КП.")
         else:
             ch4 = "Да (текущая, руб.)"
 
@@ -991,7 +1174,7 @@ def main():
                 ch5 = f"Нет (ПД '{kac['unit_pd']}' != док '{kac['unit_doc']}', нет коэф.)"
                 crit = True
                 issues.append(f"[п.2 Ед. изм.] Несовпадение ед. изм. ПД ('{kac['unit_pd']}') и КП ('{kac['unit_doc']}') без коэффициента.")
-                recs.append("Заполнить гр. 11 КАЦ (коэффициент пересчета) и пересчитать сметную цену.")
+                recs.append("[Сметчик] Заполнить гр. 11 КАЦ (коэффициент пересчета) и пересчитать сметную цену.")
             else:
                 ch5 = f"Да (пересчет '{kac['unit_doc']}'->'{kac['unit_pd']}', к={kac['k_conv']})"
         else:
@@ -1013,8 +1196,12 @@ def main():
             ch6 = "Неполные: нет " + ", ".join(missing)
             warn = True
             issues.append(f"[п.1 Реквизиты] Не заполнены/не считаны: {', '.join(missing)}.")
-            if "сайт в КАЦ" in missing or "КПП" in missing:
-                recs.append("Дополнить в КАЦ недостающие реквизиты поставщика (сайт/КПП).")
+            if any(k in missing for k in ("наименование", "ИНН", "КПП", "сайт в КАЦ")):
+                recs.append("[Сметчик] Дополнить в КАЦ недостающие реквизиты поставщика (наим./ИНН/КПП/сайт).")
+            if "ФИО в PDF" in missing:
+                recs.append("[Поставщик] Указать ФИО и должность подписанта в КП.")
+            elif "ФИО (скан)" in missing:
+                recs.append("[Сметчик] Проверить ФИО и должность подписанта на скане КП визуально.")
 
         # ЧЛ-7: Регион поставщика
         city = kac["city"]
@@ -1025,11 +1212,12 @@ def main():
             ch7 = f"Нет ({city} != {region_label})"
             warn = True
             issues.append(f"[п.3 Регион] Склад поставщика вне региона строительства ({city}).")
+            recs.append(f"[Сметчик] Проверить обоснование выбора поставщика вне региона строительства ({city}).")
         else:
             ch7 = "Нет (город не указан)"
             crit = True
             issues.append("[п.3 Регион] Не указан город склада поставщика.")
-            recs.append("Указать населенный пункт склада в гр. 26 КАЦ.")
+            recs.append("[Сметчик] Указать населенный пункт склада в гр. 26 КАЦ.")
 
         # ЧЛ-8: Допзатраты
         if not is_local and kac["deliv_rub"] == 0:
@@ -1039,7 +1227,7 @@ def main():
                 ch8 = f"Нет (НДС {vat_pct_label}%, ЗСР {kac['zsr_pct']:g}%, но доставка = 0 для {city})"
                 crit = True
                 issues.append(f"[п.3 Допзатраты] Для иногороднего поставщика ({city}) доставка в КАЦ = 0 руб.")
-                recs.append("Учесть доставку в гр. 13-14 КАЦ либо подтвердить включение в цену КП.")
+                recs.append("[Сметчик] Учесть доставку в гр. 13-14 КАЦ либо подтвердить включение в цену КП.")
         else:
             if pdf_info["found"] and pdf_info["has_delivery_incl"]:
                 ch8 = f"Да (НДС {vat_pct_label}%, ЗСР {kac['zsr_pct']:g}%; доставка включена по КП)"
@@ -1047,6 +1235,7 @@ def main():
                 ch8 = f"Частично (НДС {vat_pct_label}%, ЗСР {kac['zsr_pct']:g}%; доставка/шефмонтаж = 0)"
                 warn = True
                 issues.append("[п.3 Допзатраты] Доставка и шефмонтаж в КАЦ = 0 руб. (подтвердить включение).")
+                recs.append("[Сметчик] Подтвердить включение доставки/шефмонтажа в цену КП либо учесть в гр. 13-14 КАЦ.")
 
         # 421/пр-9: Кол-во КП >= 3 разных ИНН
         grp = kac_groups.get(kac["group_key"], [])
@@ -1058,17 +1247,17 @@ def main():
             ch9 = f"Нет (дубль ИНН: {n_off} КП, но только {n_uniq} уникальных ИНН)"
             crit = True
             issues.append(f"[п.2 Кол-во КП] В группе {kac_ref} дублируется ИНН ({n_uniq} из {n_off}).")
-            recs.append("Заменить дублирующиеся предложения на КП от независимых поставщиков.")
+            recs.append("[Сметчик] Заменить дублирующиеся предложения на КП от независимых поставщиков (разные ИНН).")
         elif kac["status_code"] == 1:
             ch9 = f"Замечание ({n_off} КП от производителя - нужно письмо об уникальности)"
             warn = True
             issues.append(f"[п.2 Кол-во КП] {n_off} КП от производителя вместо 3 (требуется письмо об отсутствии аналогов).")
-            recs.append("Приложить письмо об уникальности/отсутствии аналогов либо дополнить до 3 КП.")
+            recs.append("[Проектировщик] Приложить письмо об уникальности/отсутствии аналогов либо дополнить КАЦ до 3 КП.")
         else:
             ch9 = f"Нет ({n_off} КП от поставщика < 3)"
             crit = True
             issues.append(f"[п.2 Кол-во КП] Представлено {n_off} КП от поставщика вместо 3 по п. 14 421/пр.")
-            recs.append("Дополнить КАЦ до 3 предложений от разных поставщиков.")
+            recs.append("[Сметчик] Дополнить КАЦ до 3 предложений от разных поставщиков.")
 
         # 421/пр-10: Мин. цена и очистка НДС
         valid_p = [x["smet_price"] for x in grp if x["smet_price"] is not None]
@@ -1088,7 +1277,7 @@ def main():
             ch10 = "Нет (" + "; ".join(abad) + ")"
             crit = True
             issues.append(f"[п.3 Арифметика] {'; '.join(abad)}.")
-            recs.append("Исправить расчет в КАЦ или приложить обоснование выбора цены.")
+            recs.append("[Сметчик] Исправить расчет в КАЦ или приложить обоснование выбора цены.")
 
         # 421/пр-11: Кодирование ТЦ
         if kac["code"] in lsr_codes:
@@ -1104,7 +1293,7 @@ def main():
                 ch11 = f"Замечание (шифр в ЛСР не совпадает с КАЦ: {kac['code']})"
                 issues.append(f"[п.3 Кодирование] Шифр ТЦ в ЛСР отличается от КАЦ ({kac['code']}).")
             warn = True
-            recs.append("Синхронизировать шифр ТЦ в ЛСР с актуальным шифром в КАЦ.")
+            recs.append("[Сметчик] Синхронизировать шифр ТЦ в ЛСР с актуальным шифром в КАЦ.")
 
         status = "❌ Критическая ошибка" if crit else ("⚠️ Требует уточнения" if warn else "✅ Принято")
         recs_u = list(dict.fromkeys(recs))
@@ -1713,6 +1902,11 @@ def main():
     print(f"Saved 5-sheet 11pt KAC Audit Workbook: {args.out}")
     print(f"LSRs: {len(lsr_files)} (excluded dups: {len(excluded_dups)}) | Raw TC: {len(raw_rows)} | Unique: {len(agg_list)} | VAT: {vat_pct_label}%")
     print("Audit status:", dict(overall_stats))
+    if market_val_report is not None:
+        print(
+            f"Market JSON validation: {market_val_report['valid_priced']}/{market_val_report['checked_priced']} priced entries >=3 domains | "
+            f"errors={len(market_val_report['errors'])}, warnings={len(market_val_report['warnings'])}"
+        )
 
 
 if __name__ == "__main__":
