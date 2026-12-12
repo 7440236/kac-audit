@@ -113,6 +113,8 @@ def index_single_pdf(
     use_inspector: bool,
     max_chars: int,
     export_md_dir: str | None,
+    rel_path: str | None = None,
+    export_stem: str | None = None,
 ) -> dict[str, Any]:
     fn = os.path.basename(path)
 
@@ -408,10 +410,10 @@ def index_single_pdf(
 
     if export_md_dir is not None:
         os.makedirs(export_md_dir, exist_ok=True)
-        stem = os.path.splitext(fn)[0]
+        stem = export_stem or os.path.splitext(fn)[0]
         md_path = os.path.join(export_md_dir, f"{stem}.md")
         with open(md_path, "w", encoding="utf-8") as md_file:
-            md_file.write(f"# {fn}\n\n" + "\n".join(export_chunks))
+            md_file.write(f"# {rel_path or fn}\n\n" + "\n".join(export_chunks))
 
     non_none = {k: v for k, v in extractor_counter.items() if k != "none"}
     primary_extractor = max(non_none, key=non_none.get) if non_none else "none"
@@ -421,6 +423,8 @@ def index_single_pdf(
         images_total = sum(st["img_count"] for st in img_stats)
 
     return {
+        "filename": fn,
+        "rel_path": rel_path or fn,
         "num_pages": num_pages,
         "text_pages": text_pages,
         "native_text_pages": native_text_pages,
@@ -440,7 +444,7 @@ def index_single_pdf(
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Index KP PDF collections for KAC audit using multi-engine extraction."
+        description="Index justifying PDF files (anthology bundles or individual KP PDFs) for KAC audit."
     )
     parser.add_argument(
         "--check",
@@ -449,7 +453,7 @@ def main() -> None:
     )
     parser.add_argument(
         "--pdf-dir",
-        help="Directory containing КП_*.pdf files (or a single .pdf file path).",
+        help="Directory containing any justifying .pdf files (bundles or individual KP files), or a single .pdf path.",
     )
     parser.add_argument(
         "--out",
@@ -526,9 +530,18 @@ def main() -> None:
         ]
 
     export_md_dir = args.export_markdown.strip() or None
+    base_counts = Counter(os.path.basename(p) for p in pdf_paths)
+    is_dir_input = os.path.isdir(args.pdf_dir)
     result: dict[str, Any] = {}
     for path in pdf_paths:
         fn = os.path.basename(path)
+        rel = os.path.relpath(path, args.pdf_dir).replace("\\", "/") if is_dir_input else fn
+        key = rel if base_counts[fn] > 1 else fn
+        export_stem = (
+            os.path.splitext(rel)[0].replace("/", "__")
+            if base_counts[fn] > 1
+            else os.path.splitext(fn)[0]
+        )
         info = index_single_pdf(
             path,
             mode=args.mode,
@@ -537,12 +550,14 @@ def main() -> None:
             use_inspector=not args.no_inspector,
             max_chars=args.max_chars,
             export_md_dir=export_md_dir,
+            rel_path=rel,
+            export_stem=export_stem,
         )
-        result[fn] = info
+        result[key] = info
         ocr_note = f", {info['ocr_pages']} OCR" if info["ocr_pages"] else ""
         fb_note = f", fallback={info['fallback_reason']}" if info["fallback_reason"] else ""
         print(
-            f"{fn}: {info['num_pages']} pages, {info['text_pages']} text{ocr_note}, "
+            f"{key}: {info['num_pages']} pages, {info['text_pages']} text{ocr_note}, "
             f"{info['outline_count']} bookmarks | primary={info['primary_extractor']}{fb_note}"
         )
 

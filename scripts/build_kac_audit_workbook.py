@@ -32,24 +32,123 @@ def norm_key(s):
     return norm_text(s).lower().replace("ё", "е")
 
 
+_LATIN_TO_CYR_HOMOGLYPHS = str.maketrans({
+    "a": "а", "b": "в", "c": "с", "e": "е", "h": "н",
+    "k": "к", "m": "м", "o": "о", "p": "р", "t": "т",
+    "x": "х", "y": "у",
+})
+
+_SUPPLIER_STOPWORDS = frozenset({
+    "ооо", "зао", "оао", "пао", "ао", "ип", "тд", "гк", "ск", "пк", "нпо", "нпф", "пф",
+    "торговый", "дом", "компания", "группа", "групп", "завод", "фирма", "предприятие",
+    "центр", "сервис", "строй", "трейд", "рус", "спб", "россия", "москва", "санкт", "петербург",
+    "коммерческое", "предложение", "прайс", "лист", "прейскурант", "счет", "оферта",
+    "письмо", "ответ", "запрос", "файл", "документ", "приложение", "копия", "скан",
+    "для", "без", "или", "при", "под", "над", "про", "кп", "pdf", "doc", "docx", "xlsx", "бн",
+})
+
+_SECTION_STOPWORDS = frozenset({
+    "раздел", "подраздел", "пд", "рд", "кац", "кп", "конъюнктурный", "анализ", "цен",
+    "сводный", "сводная", "таблица", "книга", "том", "часть", "см", "пл", "титул",
+    "сборник", "обосновывающие", "документы", "обоснование", "прайсы", "прайс", "листы",
+    "этап", "корр", "испр", "изм", "финал", "итог", "new", "final", "pdf", "xlsx",
+})
+
+
+def fold_homoglyphs(s):
+    """Fold Cyrillic/Latin lookalikes and ё->е so 'СС', 'СC' and 'CC' match."""
+    return str(s or "").lower().replace("ё", "е").translate(_LATIN_TO_CYR_HOMOGLYPHS)
+
+
 def norm_bm(s):
-    s = str(s).replace("\u200e", "").strip()
+    s = str(s or "").replace("\u200e", "").strip()
+    s = s.replace("/", "\\")
     if "\\" in s:
         s = s.split("\\")[-1]
     if s.lower().endswith(".pdf"):
         s = s[:-4]
     s = re.sub(r"коммерческое предложение", "кп", s, flags=re.I)
     s = re.sub(r"№\s*", "№ ", s)
-    return " ".join(s.lower().split())
+    return " ".join(fold_homoglyphs(s).split())
+
+
+def norm_bm_loose(s):
+    """Punctuation-tolerant normalized key for matching filenames and bookmarks."""
+    base = norm_bm(s)
+    base = re.sub(r"[^a-zа-я0-9]+", " ", base)
+    return " ".join(base.split())
 
 
 def extract_doc_num(doc_file):
-    m = re.search(r"№\s*([^\s\]]+)", doc_file)
+    m = re.search(r"(?:№|#|N(?=\s*\d))\s*([^\s\]\[,;()]+)", str(doc_file or ""))
     if m:
-        num = m.group(1).strip()
-        if num.lower() not in ("б_н", "б/н", "бн"):
+        num = m.group(1).strip().strip(".,;:")
+        if num and fold_homoglyphs(num) not in ("б_н", "б/н", "бн", "б.н", "б.н.", "-"):
             return num
     return None
+
+
+def extract_doc_date(doc_file, fallback_date="", code=""):
+    for src in (doc_file, fallback_date, code):
+        s = str(src or "")
+        m = re.search(r"\b(\d{2})[._-](\d{2})[._-](\d{4})\b", s)
+        if m:
+            return f"{m.group(1)}.{m.group(2)}.{m.group(3)}"
+        m_iso = re.search(r"\b(\d{4})-(\d{2})-(\d{2})\b", s)
+        if m_iso:
+            return f"{m_iso.group(3)}.{m_iso.group(2)}.{m_iso.group(1)}"
+    return ""
+
+
+def _date_in_text(doc_date, text):
+    if not doc_date or not text:
+        return False
+    if doc_date in text:
+        return True
+    parts = doc_date.split(".")
+    if len(parts) == 3:
+        d, m, y = parts
+        return (
+            f"{d}_{m}_{y}" in text
+            or f"{d}-{m}-{y}" in text
+            or f"{y}-{m}-{d}" in text
+            or f"{d} {m} {y}" in text
+        )
+    return False
+
+
+def extract_supplier_tokens(supplier, doc_file=""):
+    """Extract distinctive supplier/brand tokens (homoglyph-folded) for disambiguation."""
+    tokens = []
+    seen = set()
+    for raw in (supplier, doc_file):
+        text = fold_homoglyphs(raw)
+        text = re.sub(r"\[[^\]]*\]", " ", text)  # skip [КП № ... от ...]
+        for tok in re.findall(r"[a-zа-я0-9]+", text):
+            if len(tok) < 3 or tok.isdigit():
+                continue
+            if tok in _SUPPLIER_STOPWORDS:
+                continue
+            if tok not in seen:
+                seen.add(tok)
+                tokens.append(tok)
+    return tokens
+
+
+def _extract_section_tokens(filename):
+    stem = re.sub(r"\.(xlsx|pdf)$", "", str(filename or ""), flags=re.I)
+    folded = fold_homoglyphs(stem)
+    tokens = []
+    for tok in re.findall(r"[a-zа-я0-9]+", folded):
+        if tok.isdigit() or len(tok) < 2:
+            continue
+        if re.fullmatch(r"(?:см|пл|пд|рд|т)\d+", tok):
+            continue
+        if tok in _SECTION_STOPWORDS:
+            continue
+        if tok not in tokens:
+            tokens.append(tok)
+    return tokens
 
 
 def clean_section_pd(osnovanie, filename):
@@ -63,15 +162,464 @@ def clean_section_pd(osnovanie, filename):
     return sec
 
 
-def detect_pdf_for_kac(kac_filename, available_pdfs):
-    """Match КАЦ_<РАЗДЕЛ>.xlsx to КП_<РАЗДЕЛ>.pdf automatically."""
-    m = re.search(r"КАЦ_(.+)\.xlsx$", kac_filename, flags=re.I)
-    if m:
-        suffix = m.group(1).strip().lower()
-        for p in available_pdfs:
-            if suffix in p.lower():
-                return p
+def detect_pdf_for_kac(kac_filename, pdf_source):
+    """Find the most likely preferred PDF bundle for a KAC Excel file (any naming).
+
+    Accepts either `pdf_idx` (dict) or `available_pdfs` (iterable of names).
+    Handles Cyrillic/Latin homoglyphs (e.g. 'СС' vs 'СC'), arbitrary PDF names
+    (not limited to 'КП_*.pdf'), section token overlap, and single project-wide
+    bundles. Returning '' never blocks cross-PDF or individual-file matching.
+    """
+    if isinstance(pdf_source, dict):
+        available_pdfs = list(pdf_source.keys())
+        meta = pdf_source
+    else:
+        available_pdfs = list(pdf_source)
+        meta = {}
+
+    if not available_pdfs:
+        return ""
+
+    def _is_title_sheet(name):
+        if "титул" not in fold_homoglyphs(name):
+            return False
+        info = meta.get(name)
+        return not isinstance(info, dict) or info.get("num_pages", 0) <= 3
+
+    candidates = [p for p in available_pdfs if not _is_title_sheet(p)] or available_pdfs
+
+    # 1. Explicit section suffix after КАЦ_ / СМx.y_ (homoglyph-folded)
+    kac_folded = fold_homoglyphs(kac_filename)
+    suffix = ""
+    for pat in (r"кац[_\s\-]+(.+)\.xlsx$", r"см\d+(?:\.\d+)*[_\s\-]+(.+)\.xlsx$"):
+        m = re.search(pat, kac_folded)
+        if m:
+            suffix = m.group(1).strip()
+            break
+
+    if suffix:
+        suffix_tokens = _extract_section_tokens(suffix)
+        best_p, best_score = "", 0
+        for p in candidates:
+            p_folded = fold_homoglyphs(p)
+            p_tokens = set(_extract_section_tokens(p))
+            score = 0
+            if len(suffix) >= 2 and re.search(
+                rf"(?<![a-zа-я0-9]){re.escape(suffix)}(?![a-zа-я0-9])", p_folded
+            ):
+                score += 100
+            elif len(suffix) >= 3 and suffix in p_folded:
+                score += 60
+            if suffix_tokens:
+                overlap = sum(1 for t in suffix_tokens if t in p_tokens)
+                if overlap:
+                    score += overlap * 25
+            if score > 0 and isinstance(meta.get(p), dict):
+                # Prefer multi-page section bundles over tiny individual files
+                if meta[p].get("num_pages", 0) > 10 or meta[p].get("outline_count", 0) >= 2:
+                    score += 10
+            if score > best_score:
+                best_score = score
+                best_p = p
+        if best_p:
+            return best_p
+
+    # 2. General token overlap when KAC file has no 'КАЦ_' prefix
+    kac_tokens = _extract_section_tokens(kac_filename)
+    if kac_tokens:
+        best_p, best_score = "", 0
+        for p in candidates:
+            p_tokens = set(_extract_section_tokens(p))
+            overlap = sum(1 for t in kac_tokens if t in p_tokens)
+            if overlap <= 0:
+                continue
+            score = overlap * 20
+            if isinstance(meta.get(p), dict) and (
+                meta[p].get("num_pages", 0) > 10 or meta[p].get("outline_count", 0) >= 2
+            ):
+                score += 5
+            if score > best_score:
+                best_score = score
+                best_p = p
+        if best_p:
+            return best_p
+
+    # 3. Single project-wide PDF bundle (arbitrary name like 'Обоснования.pdf')
+    if meta:
+        bundles = [
+            p for p in candidates
+            if isinstance(meta.get(p), dict)
+            and (meta[p].get("outline_count", 0) >= 2 or meta[p].get("num_pages", 0) > 15)
+        ]
+        if len(bundles) == 1:
+            return bundles[0]
+    elif len(candidates) == 1:
+        return candidates[0]
+
     return ""
+
+
+def _select_page_span(matched_pages, prefer_pages=None):
+    """Select tight contiguous page span (prevents merging distant hits across a big bundle)."""
+    if not matched_pages:
+        return None, None
+    pages = sorted(set(matched_pages))
+    if len(pages) == 1:
+        return pages[0], pages[0]
+    if pages[-1] - pages[0] <= 12:
+        return pages[0], pages[-1]
+
+    # Split into contiguous clusters (gap <= 2 pages)
+    clusters = []
+    cur = [pages[0]]
+    for pg in pages[1:]:
+        if pg - cur[-1] <= 2:
+            cur.append(pg)
+        else:
+            clusters.append(cur)
+            cur = [pg]
+    clusters.append(cur)
+
+    pref = set(prefer_pages or ())
+    if pref:
+        ranked = sorted(
+            clusters,
+            key=lambda cl: (sum(1 for pg in cl if pg in pref), len(cl), -cl[0]),
+            reverse=True,
+        )
+        return ranked[0][0], ranked[0][-1]
+    return clusters[0][0], clusters[0][-1]
+
+
+class PdfMatcher:
+    """Name-agnostic matcher linking KAC rows to both PDF bundles and individual KP PDFs.
+
+    Resolution order:
+      1. Direct individual PDF file match (exact/loose filename, rel_path, or non-bundle
+         filename matching doc number / supplier + date) -> full PDF (pages 1..N).
+      2. Preferred section bundle (exact/loose bookmark -> doc num -> supplier+date ->
+         page text by filename/doc num/INN+date).
+      3. Cross-PDF fallback across ALL indexed PDFs in pdf_index.json (bookmarks first,
+         then strong page-text signals).
+    """
+
+    def __init__(self, pdf_idx):
+        self.pdf_idx = pdf_idx or {}
+        self.meta = {}
+        self._cache = {}
+        self._build_index()
+
+    def _build_index(self):
+        for pdf_key, data in self.pdf_idx.items():
+            out = data.get("outline", [])
+            num_p = data.get("num_pages") or len(data.get("pages", [])) or 1
+            bookmarks = []
+            for i, bm in enumerate(out):
+                st = bm["page"]
+                en = out[i + 1]["page"] - 1 if i + 1 < len(out) else num_p
+                if en < st:
+                    en = st
+                title = bm.get("title", "")
+                bookmarks.append((norm_bm(title), norm_bm_loose(title), title, st, en))
+
+            filename = data.get("filename") or os.path.basename(pdf_key)
+            rel_path = (data.get("rel_path") or pdf_key).replace("\\", "/")
+            pages_all = data.get("pages", [])
+            folded_pages = [fold_homoglyphs(pg.get("text", "")) for pg in pages_all]
+            is_bundle = bool(len(bookmarks) >= 2 or num_p > 20)
+
+            self.meta[pdf_key] = {
+                "filename": filename,
+                "rel_path": rel_path,
+                "rel_folded": fold_homoglyphs(rel_path),
+                "bm_exact": {norm_bm(pdf_key), norm_bm(filename)},
+                "bm_loose": {norm_bm_loose(pdf_key), norm_bm_loose(filename)},
+                "name_folded": fold_homoglyphs(filename),
+                "num_pages": num_p,
+                "outline_count": len(bookmarks),
+                "is_bundle": is_bundle,
+                "bookmarks": bookmarks,
+                "pages": pages_all,
+                "folded_pages": folded_pages,
+            }
+
+    def has_bookmarkless_bundle(self, preferred_pdf=""):
+        if preferred_pdf and preferred_pdf in self.meta:
+            m = self.meta[preferred_pdf]
+            return m["outline_count"] == 0 and m["num_pages"] > 10
+        return any(
+            m["outline_count"] == 0 and m["num_pages"] > 15
+            for m in self.meta.values()
+        )
+
+    def _empty_result(self, matched_pdf=""):
+        return {
+            "found": False, "matched_pdf": matched_pdf, "match_mode": "",
+            "pages_str": "Не найден в PDF", "has_text": False,
+            "is_scan_only": False, "is_ocr": False, "extractor": "",
+            "encoding_issue": False, "blue_px_max": 0, "has_fio": False,
+            "has_delivery_incl": False, "has_pickup": False, "has_fx": False,
+        }
+
+    def _summarize_span(self, pdf_key, st, en, match_mode):
+        pages_all = self.meta[pdf_key]["pages"]
+        pages = pages_all[st - 1:en]
+        all_text = "\n".join(pg.get("text", "") for pg in pages)
+        low = all_text.lower()
+        has_text = any(pg.get("text_len", 0) > 40 for pg in pages)
+        ocr_pages = [pg for pg in pages if pg.get("ocr_applied")]
+        native_pages = [pg for pg in pages if pg.get("text_len", 0) > 40 and not pg.get("ocr_applied")]
+        is_ocr = bool(has_text and ocr_pages and not native_pages)
+        methods_cnt = Counter(
+            pg.get("extraction_method", "")
+            for pg in pages
+            if pg.get("extraction_method") and pg.get("extraction_method") != "none"
+        )
+        extractor = methods_cnt.most_common(1)[0][0] if methods_cnt else ""
+        return {
+            "found": True,
+            "matched_pdf": pdf_key,
+            "match_mode": match_mode,
+            "pages_str": f"с. {st}" if st == en else f"с. {st}-{en}",
+            "has_text": has_text,
+            "is_scan_only": not has_text,
+            "is_ocr": is_ocr,
+            "extractor": extractor,
+            "encoding_issue": any(pg.get("encoding_issue") for pg in pages),
+            "blue_px_max": max((pg.get("blue_px", 0) for pg in pages), default=0),
+            "has_fio": bool(re.search(
+                r"(директор|менеджер|исполнитель|подготовил|составил|руководитель|начальник|специалист|инженер|и\.п\.|ип\s+[а-яё]+|[А-ЯЁ][а-яё]+\s+[А-ЯЁ]\.\s*[А-ЯЁ]\.)",
+                all_text)),
+            "has_delivery_incl": bool(re.search(
+                r"(?<!без\s)доставк[а-яё]*(?:\s+на\s+объект|\s+до\s+объект[а-яё]*|\s+до\s+склад[а-яё]*)?\s+(?:включ|учтен|бесплатн)"
+                r"|(?<!без\s)(?:с\s+)?доставк[а-яё]*\s+(?:до|на)\s+объект(?!\s*(?:не\s+включ|оплачивается\s+отдельно))"
+                r"|(?<!без\s)с\s+учет[а-яё]*\s+доставк",
+                low,
+            )),
+            "has_pickup": bool(re.search(r"самовывоз|франко-склад|со\s+склада|без\s+учет[а-я]*\s+доставк", low)),
+            "has_fx": bool(re.search(r"\b(usd|eur|евро|доллар|у\.е\.)\b", low)),
+        }
+
+    def _match_direct_file(self, doc_file, dnum, doc_date, supplier_tokens):
+        if not doc_file:
+            return None
+        nk_exact = norm_bm(doc_file)
+        nk_loose = norm_bm_loose(doc_file)
+        doc_rel = fold_homoglyphs(str(doc_file).replace("\\", "/").strip())
+        dnum_f = fold_homoglyphs(dnum) if dnum else ""
+
+        # 1a. Relative path suffix match FIRST (disambiguates duplicate basenames across folders,
+        #     e.g. 'C:\Проект\СС\Прайс.pdf' -> 'СС/Прайс.pdf' rather than 'ЭОМ/Прайс.pdf')
+        if "/" in doc_rel:
+            doc_rel_no_ext = doc_rel[:-4] if doc_rel.endswith(".pdf") else doc_rel
+            for pdf_key, m in self.meta.items():
+                rel_f = m["rel_folded"]
+                rel_no_ext = rel_f[:-4] if rel_f.endswith(".pdf") else rel_f
+                if (
+                    rel_f == doc_rel
+                    or doc_rel.endswith("/" + rel_f)
+                    or rel_f.endswith("/" + doc_rel)
+                    or rel_no_ext == doc_rel_no_ext
+                    or doc_rel_no_ext.endswith("/" + rel_no_ext)
+                ):
+                    return pdf_key
+
+        # 1b. Exact or loose stem match against any PDF filename / key
+        if nk_exact:
+            for pdf_key, m in self.meta.items():
+                if nk_exact in m["bm_exact"]:
+                    return pdf_key
+        if len(nk_loose) >= 4:
+            for pdf_key, m in self.meta.items():
+                if nk_loose in m["bm_loose"]:
+                    return pdf_key
+
+        # 1c. Non-bundle individual PDF filename match by doc_num or supplier+date
+        best_key, best_score = None, 0
+        for pdf_key, m in self.meta.items():
+            if m["is_bundle"]:
+                continue
+            nf = m["name_folded"]
+            has_num = bool(dnum_f and len(dnum_f) >= 3 and dnum_f in nf)
+            has_date = _date_in_text(doc_date, nf)
+            sup_hits = sum(1 for tok in supplier_tokens if tok in nf)
+            score = 0
+            if has_num and (sup_hits > 0 or has_date):
+                score = 100 + sup_hits * 10 + (10 if has_date else 0)
+            elif sup_hits > 0 and has_date:
+                score = 80 + sup_hits * 10
+            elif has_num and len(dnum_f) >= 5 and not dnum_f.isdigit():
+                score = 60
+            if score > best_score:
+                best_score = score
+                best_key = pdf_key
+        return best_key
+
+    def _match_bookmark_in_pdf(self, pdf_key, doc_file, dnum, doc_date, supplier_tokens):
+        bms = self.meta[pdf_key]["bookmarks"]
+        if not bms:
+            return None, None
+        nk_exact = norm_bm(doc_file) if doc_file else ""
+        nk_loose = norm_bm_loose(doc_file) if doc_file else ""
+        dnum_f = fold_homoglyphs(dnum) if dnum else ""
+
+        if nk_exact:
+            for bm_ex, _, _, s0, e0 in bms:
+                if bm_ex == nk_exact:
+                    return s0, e0
+        if len(nk_loose) >= 4:
+            for _, bm_ls, _, s0, e0 in bms:
+                if bm_ls == nk_loose:
+                    return s0, e0
+
+        if dnum_f and len(dnum_f) >= 3:
+            hits = []
+            for bm_ex, bm_ls, _, s0, e0 in bms:
+                if dnum_f in bm_ex or dnum_f in bm_ls:
+                    sup_score = sum(1 for tok in supplier_tokens if tok in bm_ls)
+                    dt_score = 1 if _date_in_text(doc_date, bm_ex) else 0
+                    hits.append((sup_score * 10 + dt_score, s0, e0))
+            if hits:
+                hits.sort(key=lambda x: (-x[0], x[1]))
+                return hits[0][1], hits[0][2]
+
+        # б/н fallback: bookmark contains supplier token AND document date
+        if supplier_tokens and doc_date:
+            hits = []
+            for bm_ex, bm_ls, _, s0, e0 in bms:
+                if _date_in_text(doc_date, bm_ex):
+                    sup_score = sum(1 for tok in supplier_tokens if tok in bm_ls)
+                    if sup_score > 0:
+                        hits.append((sup_score, s0, e0))
+            if hits:
+                hits.sort(key=lambda x: (-x[0], x[1]))
+                return hits[0][1], hits[0][2]
+
+        return None, None
+
+    def _match_text_in_pdf(self, pdf_key, doc_file, dnum, doc_date, supplier_tokens, inn, *, strict=False):
+        folded_pages = self.meta[pdf_key]["folded_pages"]
+        if not folded_pages:
+            return None, None
+        dnum_f = fold_homoglyphs(dnum) if dnum else ""
+        inn_clean = re.sub(r"\D", "", str(inn or ""))
+
+        def _page_has_supplier(pt):
+            if inn_clean and len(inn_clean) >= 10 and inn_clean in pt:
+                return True
+            return any(tok in pt for tok in supplier_tokens)
+
+        # 1. Exact filename stem in text (only meaningful stems >= 6 chars)
+        if doc_file:
+            base = norm_bm(doc_file)
+            if len(base) >= 6:
+                mp = [i + 1 for i, pt in enumerate(folded_pages) if base in pt]
+                if mp:
+                    return _select_page_span(mp)
+
+        # 2. Document number in text (narrowed by supplier/INN/date when available)
+        if dnum_f and len(dnum_f) >= 3:
+            mp = [i + 1 for i, pt in enumerate(folded_pages) if dnum_f in pt]
+            if mp:
+                strong = [
+                    pg for pg in mp
+                    if _page_has_supplier(folded_pages[pg - 1])
+                    or _date_in_text(doc_date, folded_pages[pg - 1])
+                ]
+                if strong:
+                    return _select_page_span(strong, prefer_pages=strong)
+                if not strict or (len(dnum_f) >= 5 and not dnum_f.isdigit()):
+                    return _select_page_span(mp)
+
+        # 3. INN + document date on the same page (rescues bookmarkless bundles & б/н КП)
+        if inn_clean and len(inn_clean) >= 10 and doc_date:
+            mp = [
+                i + 1 for i, pt in enumerate(folded_pages)
+                if inn_clean in pt and _date_in_text(doc_date, pt)
+            ]
+            if mp:
+                return _select_page_span(mp)
+
+        return None, None
+
+    def resolve(self, preferred_pdf, doc_file, supplier="", inn="", doc_date="", code=""):
+        dnum = extract_doc_num(doc_file)
+        dt = extract_doc_date(doc_file, doc_date, code)
+        key = (preferred_pdf or "", doc_file or "", norm_key(supplier), str(inn or ""), dt)
+        if key in self._cache:
+            return self._cache[key]
+
+        if not self.pdf_idx or (not doc_file and not (inn and dt)):
+            res = self._empty_result(preferred_pdf or "")
+            self._cache[key] = res
+            return res
+
+        sup_tokens = extract_supplier_tokens(supplier, doc_file)
+
+        # Tier 1: Direct individual PDF file match (any filename!)
+        direct_pdf = self._match_direct_file(doc_file, dnum, dt, sup_tokens)
+        if direct_pdf is not None:
+            num_p = self.meta[direct_pdf]["num_pages"]
+            res = self._summarize_span(direct_pdf, 1, num_p, "file")
+            self._cache[key] = res
+            return res
+
+        # Tier 2: Search inside preferred section bundle (if matched)
+        if preferred_pdf and preferred_pdf in self.meta:
+            st, en = self._match_bookmark_in_pdf(preferred_pdf, doc_file, dnum, dt, sup_tokens)
+            if st is not None:
+                res = self._summarize_span(preferred_pdf, st, en, "bookmark")
+                self._cache[key] = res
+                return res
+            st, en = self._match_text_in_pdf(
+                preferred_pdf, doc_file, dnum, dt, sup_tokens, inn, strict=False
+            )
+            if st is not None:
+                res = self._summarize_span(preferred_pdf, st, en, "text")
+                self._cache[key] = res
+                return res
+
+        # Tier 3: Cross-PDF fallback across ALL other indexed PDFs
+        others = [p for p in self.meta if p != preferred_pdf]
+        for other_pdf in others:
+            st, en = self._match_bookmark_in_pdf(other_pdf, doc_file, dnum, dt, sup_tokens)
+            if st is not None:
+                res = self._summarize_span(other_pdf, st, en, "bookmark")
+                self._cache[key] = res
+                return res
+
+        for other_pdf in others:
+            st, en = self._match_text_in_pdf(
+                other_pdf, doc_file, dnum, dt, sup_tokens, inn, strict=True
+            )
+            if st is not None:
+                res = self._summarize_span(other_pdf, st, en, "text")
+                self._cache[key] = res
+                return res
+
+        res = self._empty_result(preferred_pdf or "")
+        self._cache[key] = res
+        return res
+
+
+def discover_unique_kacs(kac_dir):
+    """Find KAC .xlsx files recursively (or accept a single .xlsx path); pick latest if duplicated."""
+    if os.path.isfile(kac_dir):
+        fn = os.path.basename(kac_dir)
+        return [(fn, fn, kac_dir)]
+    by_name = defaultdict(list)
+    for root, dirs, files in os.walk(kac_dir):
+        dirs.sort()
+        for fn in sorted(files):
+            if fn.endswith(".xlsx") and not fn.startswith("~$"):
+                full = os.path.join(root, fn)
+                rel = os.path.relpath(full, kac_dir)
+                by_name[fn].append((os.path.getmtime(full), rel, full))
+    selected = []
+    for fn, entries in sorted(by_name.items()):
+        entries.sort(key=lambda x: (x[0], x[1]))
+        selected.append((entries[-1][1], fn, entries[-1][2]))
+    return selected
 
 
 def discover_unique_lsrs(lsr_dir):
@@ -122,91 +670,12 @@ def main():
         with open(args.pdf_index, encoding="utf-8") as f:
             pdf_idx = json.load(f)
 
-    bm_map = {}
-    for pdf_name, data in pdf_idx.items():
-        out = data.get("outline", [])
-        num_p = data.get("num_pages", 1)
-        ranges = []
-        for i, bm in enumerate(out):
-            st = bm["page"]
-            en = out[i + 1]["page"] - 1 if i + 1 < len(out) else num_p
-            if en < st:
-                en = st
-            ranges.append((norm_bm(bm["title"]), bm["title"], st, en))
-        bm_map[pdf_name] = ranges
+    pdf_matcher = PdfMatcher(pdf_idx)
 
-    pdf_doc_cache = {}
-
-    def get_pdf_info(pdf_file, doc_file):
-        key = (pdf_file, doc_file)
-        if key in pdf_doc_cache:
-            return pdf_doc_cache[key]
-        if not pdf_file or pdf_file not in pdf_idx or not doc_file:
-            res = {"found": False, "pages_str": "Не найден в PDF", "has_text": False,
-                   "is_scan_only": False, "is_ocr": False, "extractor": "",
-                   "encoding_issue": False, "blue_px_max": 0, "has_fio": False,
-                   "has_delivery_incl": False, "has_pickup": False, "has_fx": False}
-            pdf_doc_cache[key] = res
-            return res
-        nk_doc = norm_bm(doc_file)
-        st, en = None, None
-        for nk, _, s0, e0 in bm_map.get(pdf_file, []):
-            if nk == nk_doc:
-                st, en = s0, e0
-                break
-        dnum = extract_doc_num(doc_file)
-        if st is None and dnum and len(dnum) >= 3:
-            for nk, _, s0, e0 in bm_map.get(pdf_file, []):
-                if dnum.lower() in nk:
-                    st, en = s0, e0
-                    break
-        pages_all = pdf_idx[pdf_file]["pages"]
-        if st is None and dnum and len(dnum) >= 3:
-            mp = [pg["page"] for pg in pages_all if dnum.lower() in pg["text"].lower()]
-            if mp:
-                st, en = min(mp), max(mp)
-        if st is None:
-            base_no_ext = doc_file[:-4] if doc_file.lower().endswith(".pdf") else doc_file
-            mp = [pg["page"] for pg in pages_all if base_no_ext.lower() in pg["text"].lower()]
-            if mp:
-                st, en = min(mp), max(mp)
-        if st is None:
-            res = {"found": False, "pages_str": "Не найден в PDF", "has_text": False,
-                   "is_scan_only": False, "is_ocr": False, "extractor": "",
-                   "encoding_issue": False, "blue_px_max": 0, "has_fio": False,
-                   "has_delivery_incl": False, "has_pickup": False, "has_fx": False}
-        else:
-            pages = pages_all[st - 1:en]
-            all_text = "\n".join(pg["text"] for pg in pages)
-            low = all_text.lower()
-            has_text = any(pg["text_len"] > 40 for pg in pages)
-            ocr_pages = [pg for pg in pages if pg.get("ocr_applied")]
-            native_pages = [pg for pg in pages if pg["text_len"] > 40 and not pg.get("ocr_applied")]
-            is_ocr = bool(has_text and ocr_pages and not native_pages)
-            methods_cnt = Counter(
-                pg.get("extraction_method", "")
-                for pg in pages
-                if pg.get("extraction_method") and pg.get("extraction_method") != "none"
-            )
-            extractor = methods_cnt.most_common(1)[0][0] if methods_cnt else ""
-            res = {
-                "found": True,
-                "pages_str": f"с. {st}" if st == en else f"с. {st}-{en}",
-                "has_text": has_text,
-                "is_scan_only": not has_text,
-                "is_ocr": is_ocr,
-                "extractor": extractor,
-                "encoding_issue": any(pg.get("encoding_issue") for pg in pages),
-                "blue_px_max": max((pg["blue_px"] for pg in pages), default=0),
-                "has_fio": bool(re.search(
-                    r"(директор|менеджер|исполнитель|подготовил|составил|руководитель|начальник|специалист|инженер|и\.п\.|ип\s+[а-яё]+|[А-ЯЁ][а-яё]+\s+[А-ЯЁ]\.\s*[А-ЯЁ]\.)",
-                    all_text)),
-                "has_delivery_incl": bool(re.search(r"доставк[а-я]*\s+(включ|учтен|до\s+объект|бесплатн)|с\s+учет[а-я]*\s+доставк", low)),
-                "has_pickup": bool(re.search(r"самовывоз|франко-склад|со\s+склада|без\s+учет[а-я]*\s+доставк", low)),
-                "has_fx": bool(re.search(r"\b(usd|eur|евро|доллар|у\.е\.)\b", low)),
-            }
-        pdf_doc_cache[key] = res
-        return res
+    def get_pdf_info(pdf_file, doc_file, supplier="", inn="", doc_date="", code=""):
+        return pdf_matcher.resolve(
+            pdf_file, doc_file, supplier=supplier, inn=inn, doc_date=doc_date, code=code
+        )
 
     # Load optional market JSON
     market_by_pos, market_by_name, unverified_by_pos = {}, {}, {}
@@ -230,12 +699,10 @@ def main():
     kac_files_seen = []
     detected_quarter = ""
 
-    for fn in sorted(os.listdir(args.kac_dir)):
-        if not fn.endswith(".xlsx") or fn.startswith("~$"):
-            continue
+    for _rel_kac, fn, full_kac_path in discover_unique_kacs(args.kac_dir):
         kac_files_seen.append(fn)
-        pdf_f = detect_pdf_for_kac(fn, list(pdf_idx.keys()))
-        wb = openpyxl.load_workbook(os.path.join(args.kac_dir, fn), data_only=True, read_only=True)
+        pdf_f = detect_pdf_for_kac(fn, pdf_idx)
+        wb = openpyxl.load_workbook(full_kac_path, data_only=True, read_only=True)
         ws = wb[wb.sheetnames[0]]
         cur_sec = ""
         for r_idx, row in enumerate(ws.iter_rows(values_only=True), 1):
@@ -407,7 +874,14 @@ def main():
 
         kac_ref = f"{kac['kac_short']} / поз. {kac['kac_num']}"
         doc_file = kac["doc_file"]
-        pdf_info = get_pdf_info(kac["pdf_file"], doc_file)
+        pdf_info = get_pdf_info(
+            kac["pdf_file"],
+            doc_file,
+            supplier=kac["supplier"],
+            inn=kac["inn"],
+            doc_date=kac["date_col"],
+            code=kac["code"],
+        )
 
         # ЧЛ-1: Вид документа
         m_dt = re.search(r"\[([^\[\]]+)\]", doc_file)
@@ -432,16 +906,17 @@ def main():
             ch2 = "Требует виз. проверки (PDF не индексированы)"
             warn = True
         elif not pdf_info["found"]:
-            if kac["pdf_file"] in pdf_idx and pdf_idx[kac["pdf_file"]].get("outline_count", 0) == 0:
-                ch2 = f"Требует виз. проверки (в {kac['pdf_file']} нет закладок)"
+            if pdf_matcher.has_bookmarkless_bundle(kac["pdf_file"]):
+                target_lbl = kac["pdf_file"] or "сборнике PDF"
+                ch2 = f"Требует виз. проверки (в {target_lbl} нет закладок)"
                 warn = True
-                issues.append(f"[п.1 Заверение] В {kac['pdf_file']} нет закладок для автосопоставления.")
-                recs.append(f"Проверить подпись и печать в {kac['pdf_file']} визуально.")
+                issues.append(f"[п.1 Заверение] В {target_lbl} нет закладок для автосопоставления.")
+                recs.append(f"Проверить подпись и печать в {target_lbl} визуально.")
             else:
                 ch2 = "Нет (документ не найден в PDF)"
                 crit = True
                 issues.append(f"[п.1 Заверение] Документ '{doc_file}' не найден в {kac['pdf_file'] or 'PDF'}.")
-                recs.append("Приложить скан подписанного КП в сборник PDF.")
+                recs.append("Приложить скан подписанного КП в сборник или папку PDF.")
         elif pdf_info["blue_px_max"] >= 350:
             ch2 = f"Да (печать/подпись в PDF, {pdf_info['pages_str']})"
         elif raw_dtype == "Прейскурант":
@@ -658,10 +1133,19 @@ def main():
         if item["kac"] and "kac_file" in item["kac"] and item["kac"]["doc_file"]:
             df = item["kac"]["doc_file"]
             doc_statuses[df].add(au["status"])
-            dk = (item["kac"]["pdf_file"], df)
+            pinfo = get_pdf_info(
+                item["kac"]["pdf_file"],
+                df,
+                supplier=item["kac"]["supplier"],
+                inn=item["kac"]["inn"],
+                doc_date=item["kac"]["date_col"],
+                code=item["kac"]["code"],
+            )
+            matched_pdf = pinfo.get("matched_pdf") or item["kac"]["pdf_file"] or "Не найден"
+            dk = (matched_pdf, df)
             if dk not in used_docs:
                 used_docs[dk] = {"supplier": item["supplier"], "city": item["kac"]["city"],
-                                 "count": 0, "sum_no_vat": 0.0, "info": get_pdf_info(*dk)}
+                                 "count": 0, "sum_no_vat": 0.0, "info": pinfo}
             used_docs[dk]["count"] += 1
             used_docs[dk]["sum_no_vat"] += item["total_no_vat"]
 
@@ -1174,7 +1658,7 @@ def main():
         else: c.alignment = Alignment(horizontal="left", vertical="center")
     ws5.row_dimensions[2].height = 32
 
-    for ci, h in enumerate(["№", "Сборник PDF", "Документ (из КАЦ)", "Поставщик", "Город склада",
+    for ci, h in enumerate(["№", "Файл / сборник PDF", "Документ (из КАЦ)", "Поставщик", "Город склада",
                             "Позиций в реестре", "Сумма без НДС, руб.", "Страницы в PDF",
                             "Текстовый слой / Скан", "Синяя печать/подпись (пикс.)", "ФИО в тексте",
                             "Доставка в тексте", "Итог проверки"], 1):
