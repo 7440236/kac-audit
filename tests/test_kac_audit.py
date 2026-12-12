@@ -27,21 +27,24 @@ sys.path.insert(0, str(SCRIPTS_DIR))
 
 import build_kac_audit_workbook as bkw
 import extract_pdfs
+import market_validator as mv
 import pdf_pipeline
 
 
 def test_syntax_and_skill_structure():
     """Verify Python syntax and compact SKILL.md with valid reference/script links."""
-    for name in ("pdf_pipeline.py", "extract_pdfs.py", "build_kac_audit_workbook.py"):
+    for name in ("pdf_pipeline.py", "extract_pdfs.py", "market_validator.py", "build_kac_audit_workbook.py"):
         path = SCRIPTS_DIR / name
         ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
 
     skill_md = SKILL_ROOT / "SKILL.md"
     content = skill_md.read_text(encoding="utf-8")
     lines = content.splitlines()
-    assert len(lines) <= 120, f"SKILL.md should stay concise (<=120 lines), got {len(lines)}"
-    assert len(content) < 7500, f"SKILL.md should stay lean (<7500 chars), got {len(content)}"
-    assert len(content.encode("utf-8")) < 12000, "SKILL.md should stay under 12 KB UTF-8"
+    assert len(lines) <= 125, f"SKILL.md should stay concise (<=125 lines), got {len(lines)}"
+    assert len(content) < 8500, f"SKILL.md should stay lean (<8500 chars), got {len(content)}"
+    assert len(content.encode("utf-8")) < 14000, "SKILL.md should stay under 14 KB UTF-8"
+    for kw in ("Шаг 3.5", "--market-scope pareto", "--market-scope all", "--market-scope none", "--strict-coverage", "--export-market-queue"):
+        assert kw in content, f"Missing '{kw}' in SKILL.md"
 
     # Verify all relative markdown links in SKILL.md resolve to existing files
     for rel in re.findall(r"\]\(\./([^)#]+)\)", content):
@@ -52,13 +55,14 @@ def test_syntax_and_skill_structure():
     for ref in (
         "references/pdf-extraction.md",
         "references/checklist-421pr.md",
+        "references/market-verification.md",
         "references/excel-design-spec.md",
         "references/reporting-standards.md",
     ):
         assert (SKILL_ROOT / ref).exists(), f"Missing reference file: {ref}"
 
     rep_std = (SKILL_ROOT / "references/reporting-standards.md").read_text(encoding="utf-8")
-    for required_section in ("Бан-лист", "Было → Стало", "Quick Check", "Quality Gate", "40/50"):
+    for required_section in ("Бан-лист", "Было → Стало", "Контроль полноты", "Quick Check", "Quality Gate", "40/50"):
         assert required_section in rep_std, f"Missing '{required_section}' in reporting-standards.md"
 
 
@@ -362,121 +366,443 @@ def _build_fixture_project(tmp: str):
     return lsr_dir, os.path.join(tmp, "kac"), idx_file
 
 
-def test_e2e_strict_market_and_actor_tags():
-    """Verify --strict-market gating, non-strict warning mode, and actor tags on all ⚠️/❌ recommendations."""
+def test_pareto_scope_math():
+    """Verify Pareto cutoff takes max(80% budget count, >=50k RUB count)."""
+    # Case A: >=50k covers MORE items (3) than 80% budget (1 item = 850k out of 1M)
+    items_a = [
+        {"total_no_vat": 850_000.0},
+        {"total_no_vat": 70_000.0},
+        {"total_no_vat": 60_000.0},
+        {"total_no_vat": 15_000.0},
+        {"total_no_vat": 5_000.0},
+    ]
+    p_a = bkw.compute_pareto_scope(items_a, budget_pct=0.80, min_sum_no_vat=50_000.0)
+    assert p_a["by_budget_count"] == 1
+    assert p_a["by_threshold_count"] == 3
+    assert p_a["pareto_count"] == 3
+    assert p_a["minor_count"] == 2
+    assert round(p_a["pareto_pct"], 1) == 98.0
+
+    # Case B: 80% budget covers MORE items (4) than >=50k (0 items >= 50k)
+    items_b = [{"total_no_vat": 20_000.0} for _ in range(5)]
+    p_b = bkw.compute_pareto_scope(items_b, budget_pct=0.80, min_sum_no_vat=50_000.0)
+    assert p_b["by_threshold_count"] == 0
+    assert p_b["by_budget_count"] == 4
+    assert p_b["pareto_count"] == 4
+    assert p_b["minor_count"] == 1
+
+    # Case C: empty list
+    p_c = bkw.compute_pareto_scope([])
+    assert p_c["pareto_count"] == 0 and p_c["total_count"] == 0
+
+
+def test_structured_v2_reconciliation_and_edge_cases():
+    """Test post-registry reconciliation, structured offers[], programmatic mean, mass-rule ban, and 520/521 gate."""
+    # Build synthetic 4-item registry matching reviewer's experiment
+    agg4 = [
+        {"name": "Щит ША-01", "unit": "шт", "supplier": "ООО Завод", "unit_price_no_vat": 50000.0, "total_no_vat": 100000.0},
+        {"name": "Светильник IP65", "unit": "шт", "supplier": "ООО Свет", "unit_price_no_vat": 1500.0, "total_no_vat": 75000.0},
+        {"name": "Лоток 100х50", "unit": "м", "supplier": "ООО Лоток", "unit_price_no_vat": 300.0, "total_no_vat": 60000.0},
+        {"name": "Кабель 3х2,5", "unit": "м", "supplier": "ООО Кабель", "unit_price_no_vat": 100.0, "total_no_vat": 10000.0},
+    ]
+    for it in agg4:
+        it["item_id"] = mv.compute_item_id(it["name"], it["unit"], it["supplier"], it["unit_price_no_vat"])
+    pareto4 = mv.compute_pareto_scope(agg4)
+    assert pareto4["pareto_count"] == 3
+
+    def _mk_offers(unit, prices=(110.0, 120.0, 130.0)):
+        domains = ["https://etm.ru/p/1", "https://vseinstrumenti.ru/p/2", "https://rs24.ru/p/3"]
+        sups = ["ЭТМ", "ВсеИнструменты", "Русский Свет"]
+        return [
+            {"supplier": s, "url": u, "price_vat": p, "unit": unit, "checked_at": "2026-12-12"}
+            for s, u, p in zip(sups, domains, prices)
+        ]
+
+    # Case 1: 0 of 4 checked -> MUST block in both 'all' and 'pareto' under --strict-coverage
+    r0 = mv.reconcile_market_coverage(agg4, {}, "all", pareto4, strict_coverage=True)
+    assert r0["summary"]["release_allowed"] is False
+    assert r0["summary"]["remaining_in_scope"] == 4
+    assert r0["summary"]["coverage_pct"] == 0.0
+
+    # Case 2: 1 of 4 checked -> MUST block
+    mj_1 = {"items": [{"item_id": agg4[3]["item_id"], "status": "verified", "offers": _mk_offers("м")}]}
+    r1 = mv.reconcile_market_coverage(agg4, mj_1, "all", pareto4, strict_coverage=True)
+    assert r1["summary"]["release_allowed"] is False
+    assert r1["summary"]["documented_in_scope"] == 1
+    assert r1["summary"]["remaining_in_scope"] == 3
+
+    # Case 3: Position worth 100,000 RUB missed in PARETO mode -> MUST be ⚪ not_searched (NEVER minor <50k!) and block!
+    mj_miss_100k = {
+        "items": [
+            {"item_id": agg4[1]["item_id"], "status": "verified", "offers": _mk_offers("шт", (1700.0, 1800.0, 1900.0))},
+            {"item_id": agg4[2]["item_id"], "status": "not_found", "queries": ["Лоток 100х50 цена"], "checked_at": "2026-12-12", "note": "0 цен"},
+        ]
+    }
+    r_miss = mv.reconcile_market_coverage(agg4, mj_miss_100k, "pareto", pareto4, strict_coverage=True)
+    assert r_miss["summary"]["release_allowed"] is False
+    assert r_miss["per_item"][1]["status"] == "not_searched"
+    assert r_miss["per_item"][1]["status_label"] == "⚪ Поиск не выполнен"
+    assert "мелкие" not in r_miss["per_item"][1]["note"].lower()
+    assert r_miss["per_item"][4]["status"] == "outside_pareto"
+    assert r_miss["per_item"][4]["status_label"] == "➖ Вне отсечки Парето"
+
+    # Case 4: Programmatic average calculation overrides wrong manual avg_price_vat; unit mismatch & duplicate domains rejected
+    mj_checks = {
+        "items": [
+            {
+                "item_id": agg4[0]["item_id"],
+                "status": "on_request",
+                "evidence_url": "",  # MISSING -> unsubstantiated_on_request!
+            },
+            {
+                "item_id": agg4[1]["item_id"],
+                "status": "verified",
+                "avg_price_vat": 99999.0,  # WRONG manual avg -> overridden with (1700+1800+1900)/3 = 1800.0!
+                "offers": _mk_offers("шт", (1700.0, 1800.0, 1900.0)),
+            },
+            {
+                "item_id": agg4[2]["item_id"],
+                "status": "verified",
+                "offers": [
+                    {"supplier": "A", "url": "https://etm.ru/1", "price_vat": 300.0, "unit": "рул", "checked_at": "2026-12-12"},  # unit mismatch!
+                    {"supplier": "B", "url": "https://www.etm.ru/2", "price_vat": 310.0, "unit": "м", "checked_at": "2026-12-12"},
+                    {"supplier": "C", "url": "https://rs24.ru/3", "price_vat": 320.0, "unit": "м", "checked_at": "2026-12-12"},
+                ],
+            },
+            {
+                "item_id": agg4[3]["item_id"],
+                "status": "not_found",
+                "queries": [],  # MISSING -> unsubstantiated_not_found!
+            },
+        ],
+        "bespoke_suppliers": ["ООО Завод"],  # FORBIDDEN under --strict-coverage!
+    }
+    r_chk = mv.reconcile_market_coverage(agg4, mj_checks, "all", pareto4, strict_coverage=True)
+    err_codes = {e["code"] for e in r_chk["errors"]}
+    assert "mass_rule_forbidden" in err_codes
+    assert "unsubstantiated_on_request" in err_codes
+    assert "offer_unit_mismatch" in err_codes
+    assert "unsubstantiated_not_found" in err_codes
+    assert r_chk["per_item"][2]["avg_price_vat"] == 1800.0  # computed programmatically, NOT 99999!
+    assert any(w["code"] == "avg_price_overridden" for w in r_chk["warnings"])
+
+    # Case 5: Duplicate & dangling entries detected
+    mj_dup = {
+        "items": [
+            {"item_id": agg4[0]["item_id"], "status": "on_request", "evidence_url": "https://zavod.ru/sha01"},
+            {"item_id": agg4[0]["item_id"], "status": "on_request", "evidence_url": "https://zavod.ru/sha01"},
+            {"item_id": "deadbeef00", "status": "not_found", "queries": ["x"], "checked_at": "2026-12-12"},
+        ]
+    }
+    r_dup = mv.reconcile_market_coverage(agg4, mj_dup, "all", pareto4, strict_coverage=True)
+    dup_codes = {e["code"] for e in r_dup["errors"]}
+    assert "duplicate_entry" in dup_codes and "dangling_entry" in dup_codes
+
+    # Case 6: 521-item registry with 1 missed item (even costing 150 RUB) -> MUST block!
+    agg521 = [
+        {
+            "name": f"Товар каталожный №{i}",
+            "unit": "шт",
+            "supplier": f"ООО Поставщик {i % 20}",
+            "unit_price_no_vat": float(600 - i),
+            "total_no_vat": float((600 - i) * 10),
+        }
+        for i in range(1, 522)
+    ]
+    for it in agg521:
+        it["item_id"] = mv.compute_item_id(it["name"], it["unit"], it["supplier"], it["unit_price_no_vat"])
+    pareto521 = mv.compute_pareto_scope(agg521)
+
+    items_520 = []
+    for idx, it in enumerate(agg521[:520], 1):
+        if idx % 4 == 1:
+            items_520.append({"item_id": it["item_id"], "status": "verified", "offers": _mk_offers("шт")})
+        elif idx % 4 == 2:
+            items_520.append({"item_id": it["item_id"], "status": "partial", "offers": _mk_offers("шт")[:2]})
+        elif idx % 4 == 3:
+            items_520.append({"item_id": it["item_id"], "status": "on_request", "evidence_url": f"https://vendor{idx}.ru/item"})
+        else:
+            items_520.append({"item_id": it["item_id"], "status": "not_found", "queries": [f"Товар {idx} цена"], "checked_at": "2026-12-12", "note": "нет в открытой продаже"})
+
+    r_520 = mv.reconcile_market_coverage(agg521, {"items": items_520}, "all", pareto521, strict_coverage=True)
+    assert r_520["summary"]["total_items"] == 521
+    assert r_520["summary"]["documented_in_scope"] == 520
+    assert r_520["summary"]["remaining_in_scope"] == 1
+    assert round(r_520["summary"]["coverage_pct"], 2) == 99.81
+    assert r_520["summary"]["release_allowed"] is False
+    assert len(r_520["missing_in_scope"]) == 1 and r_520["missing_in_scope"][0]["pos"] == 521
+
+    # Adding the 521st documented record unlocks 100.00% release!
+    items_521 = items_520 + [{
+        "item_id": agg521[520]["item_id"],
+        "status": "not_found",
+        "queries": ["Товар каталожный №521 цена"],
+        "checked_at": "2026-12-12",
+        "note": "0 открытых предложений",
+    }]
+    r_521 = mv.reconcile_market_coverage(agg521, {"items": items_521}, "all", pareto521, strict_coverage=True)
+    assert r_521["summary"]["documented_in_scope"] == 521
+    assert r_521["summary"]["remaining_in_scope"] == 0
+    assert r_521["summary"]["coverage_pct"] == 100.0
+    assert r_521["summary"]["release_allowed"] is True
+
+
+def test_e2e_strict_coverage_queue_and_521_cli():
+    """End-to-end CLI tests: --export-market-queue, --strict-coverage (pareto/all/none), Sheet 1/4 statuses, and 520/521 CLI block."""
     with tempfile.TemporaryDirectory() as tmp:
         lsr_dir, kac_dir, idx_file = _build_fixture_project(tmp)
 
-        # 1. Invalid market JSON (<3 unique domains) MUST fail under --strict-market (exit code 2)
-        bad_market = os.path.join(tmp, "bad_market.json")
-        Path(bad_market).write_text(json.dumps({
+        # 0. Step 3 initial run with --market-scope none + --export-market-queue
+        queue_path = os.path.join(tmp, "market_queue.json")
+        out_none = os.path.join(tmp, "none_out.xlsx")
+        res_none = subprocess.run(
+            [
+                sys.executable, str(SCRIPTS_DIR / "build_kac_audit_workbook.py"),
+                "--lsr-dir", lsr_dir, "--kac-dir", kac_dir, "--pdf-index", idx_file,
+                "--market-scope", "none", "--export-market-queue", queue_path,
+                "--audit-date", "2026-12-12", "--q-end", "2026-09-30", "--out", out_none,
+            ],
+            capture_output=True, text=True, encoding="utf-8",
+        )
+        assert res_none.returncode == 0, res_none.stderr
+        assert "Market scope preview (for Step 4 choice):" in res_none.stdout
+        assert "-> 3/4 pos (95.9% budget" in res_none.stdout
+        assert os.path.exists(queue_path)
+
+        queue = json.loads(Path(queue_path).read_text(encoding="utf-8"))
+        assert len(queue["items"]) == 4
+        assert [it["in_pareto"] for it in queue["items"]] == [True, True, True, False]
+        q_ids = {it["pos"]: it["item_id"] for it in queue["items"]}
+
+        wb_none = openpyxl.load_workbook(out_none)
+        assert "без рыночной проверки" in wb_none["Сводная по КП"]["L3"].value
+        assert wb_none["Сводная по КП"].cell(6, 15).value == "➖ Проверка отключена"
+
+        # 1. --strict-coverage rejects legacy v1 format (without structured offers[])
+        legacy_json = os.path.join(tmp, "legacy.json")
+        Path(legacy_json).write_text(json.dumps({
             "by_pos": {
-                "4": {"avg_price_vat": 120.0, "note": "Только 2 сайта: https://etm.ru (115), https://pulscen.ru (125)"}
+                "4": {"avg_price_vat": 120.0, "note": "https://etm.ru (115), https://vseinstrumenti.ru (120), https://rs24.ru (125)"}
             }
         }, ensure_ascii=False), encoding="utf-8")
-        out_bad = os.path.join(tmp, "should_not_exist.xlsx")
-        res_strict_fail = subprocess.run(
+        out_leg_fail = os.path.join(tmp, "leg_fail.xlsx")
+        res_leg_fail = subprocess.run(
             [
                 sys.executable, str(SCRIPTS_DIR / "build_kac_audit_workbook.py"),
                 "--lsr-dir", lsr_dir, "--kac-dir", kac_dir, "--pdf-index", idx_file,
-                "--market-json", bad_market, "--strict-market",
-                "--audit-date", "2026-12-12", "--q-end", "2026-09-30", "--out", out_bad,
+                "--market-json", legacy_json, "--market-scope", "all", "--strict-coverage",
+                "--audit-date", "2026-12-12", "--q-end", "2026-09-30", "--out", out_leg_fail,
             ],
             capture_output=True, text=True, encoding="utf-8",
         )
-        assert res_strict_fail.returncode == 2, f"Expected exit code 2, got {res_strict_fail.returncode}: {res_strict_fail.stderr}"
-        assert "[market-validator]" in res_strict_fail.stderr
-        assert not os.path.exists(out_bad), "--strict-market must abort before writing workbook"
+        assert res_leg_fail.returncode == 2
+        assert "ЗАБЛОКИРОВАН" in res_leg_fail.stderr
+        assert not os.path.exists(out_leg_fail)
 
-        # 2. Same invalid market JSON WITHOUT --strict-market warns to stderr and succeeds
-        out_warn = os.path.join(tmp, "warn_out.xlsx")
-        res_warn = subprocess.run(
+        # 2. Structured v2 Pareto JSON (covers all 3 Pareto items pos 1..3, omits minor pos 4)
+        pareto_v2 = os.path.join(tmp, "pareto_v2.json")
+        pareto_items = [
+            {
+                "item_id": q_ids[1], "pos": 1, "status": "on_request",
+                "evidence_url": "https://zavod.ru/catalog/sha-01", "checked_at": "2026-12-12",
+                "note": "Индивидуальная сборка по опросному листу.",
+            },
+            {
+                "item_id": q_ids[2], "pos": 2, "status": "partial",
+                "offers": [
+                    {"supplier": "ЭТМ", "url": "https://etm.ru/cat/svet1", "price_vat": 1800.0, "unit": "шт", "checked_at": "2026-12-12"},
+                    {"supplier": "Лунда", "url": "https://lunda.ru/cat/svet1", "price_vat": 1850.0, "unit": "шт", "checked_at": "2026-12-12"},
+                ],
+                "queries": ["Светильник светодиодный IP65 купить цена"],
+            },
+            {
+                "item_id": q_ids[3], "pos": 3, "status": "not_found",
+                "queries": ["Лоток перфорированный 100х50 цена с НДС"],
+                "checked_at": "2026-12-12", "note": "0 открытых предложений на точную модификацию.",
+            },
+        ]
+        Path(pareto_v2).write_text(json.dumps({"schema_version": 2, "items": pareto_items}, ensure_ascii=False), encoding="utf-8")
+
+        # 2a. Passes under --market-scope pareto --strict-coverage!
+        out_par = os.path.join(tmp, "par_ok.xlsx")
+        res_par = subprocess.run(
             [
                 sys.executable, str(SCRIPTS_DIR / "build_kac_audit_workbook.py"),
                 "--lsr-dir", lsr_dir, "--kac-dir", kac_dir, "--pdf-index", idx_file,
-                "--market-json", bad_market,
-                "--audit-date", "2026-12-12", "--q-end", "2026-09-30", "--out", out_warn,
+                "--market-json", pareto_v2, "--market-scope", "pareto", "--strict-coverage",
+                "--audit-date", "2026-12-12", "--q-end", "2026-09-30", "--out", out_par,
             ],
             capture_output=True, text=True, encoding="utf-8",
         )
-        assert res_warn.returncode == 0, res_warn.stderr
-        assert "[market-validator]" in res_warn.stderr
-        assert os.path.exists(out_warn)
+        assert res_par.returncode == 0, res_par.stderr
+        assert res_par.stderr.strip() == "", res_par.stderr
+        assert "Coverage: 3/3 (100.00%) | Release: ✅ Разрешён" in res_par.stdout
+        wb_par = openpyxl.load_workbook(out_par)
+        assert wb_par["Сводная по КП"].cell(9, 15).value == "➖ Вне отсечки Парето"
 
-        # 3. Valid market JSON (>=3 unique domains) + --strict-market -> exit 0 + verify actor tags & Excel colors
-        good_market = os.path.join(tmp, "good_market.json")
-        Path(good_market).write_text(json.dumps({
-            "by_pos": {
-                "4": {
-                    "avg_price_vat": 120.0,
-                    "note": "Средняя по 3 поставщикам (12.12.2026): https://etm.ru (115), https://vseinstrumenti.ru (120), https://rusklimat.ru (125).",
-                },
-            },
-            "unverified_by_pos": {
-                "1": "Не проверено: индивидуальная сборка щита (открытых цен: 0 из 3).",
-            },
-        }, ensure_ascii=False), encoding="utf-8")
-        out_good = os.path.join(tmp, "good_out.xlsx")
+        # 2b. Same JSON MUST FAIL under --market-scope all --strict-coverage (pos 4 missing!)
+        out_all_fail = os.path.join(tmp, "all_fail.xlsx")
+        res_all_fail = subprocess.run(
+            [
+                sys.executable, str(SCRIPTS_DIR / "build_kac_audit_workbook.py"),
+                "--lsr-dir", lsr_dir, "--kac-dir", kac_dir, "--pdf-index", idx_file,
+                "--market-json", pareto_v2, "--market-scope", "all", "--strict-coverage",
+                "--audit-date", "2026-12-12", "--q-end", "2026-09-30", "--out", out_all_fail,
+            ],
+            capture_output=True, text=True, encoding="utf-8",
+        )
+        assert res_all_fail.returncode == 2
+        assert "Осталось обработать: 1" in res_all_fail.stderr
+        assert q_ids[4] in res_all_fail.stderr
+        assert not os.path.exists(out_all_fail)
+
+        # 3. Complete 100% v2 JSON (all 4 statuses: on_request, partial, not_found, verified!) -> exit 0!
+        full_v2 = os.path.join(tmp, "full_v2.json")
+        full_items = pareto_items + [{
+            "item_id": q_ids[4], "pos": 4, "status": "verified",
+            "offers": [
+                {"supplier": "ЭТМ", "url": "https://etm.ru/cat/vvg", "price_vat": 115.0, "unit": "м", "checked_at": "2026-12-12"},
+                {"supplier": "ВсеИнструменты", "url": "https://vseinstrumenti.ru/cat/vvg", "price_vat": 120.0, "unit": "м", "checked_at": "2026-12-12"},
+                {"supplier": "Русский Свет", "url": "https://rs24.ru/cat/vvg", "price_vat": 125.0, "unit": "м", "checked_at": "2026-12-12"},
+            ],
+        }]
+        Path(full_v2).write_text(json.dumps({"schema_version": 2, "items": full_items}, ensure_ascii=False), encoding="utf-8")
+        out_full = os.path.join(tmp, "full_ok.xlsx")
         res_ok = subprocess.run(
             [
                 sys.executable, str(SCRIPTS_DIR / "build_kac_audit_workbook.py"),
                 "--lsr-dir", lsr_dir, "--kac-dir", kac_dir, "--pdf-index", idx_file,
-                "--market-json", good_market, "--strict-market",
-                "--audit-date", "2026-12-12", "--q-end", "2026-09-30", "--out", out_good,
+                "--market-json", full_v2, "--market-scope", "all", "--strict-coverage",
+                "--audit-date", "2026-12-12", "--q-end", "2026-09-30", "--out", out_full,
             ],
             capture_output=True, text=True, encoding="utf-8",
         )
         assert res_ok.returncode == 0, f"STDERR:\n{res_ok.stderr}\nSTDOUT:\n{res_ok.stdout}"
-        assert res_ok.stderr.strip() == "", f"Expected zero warnings for valid market JSON, got: {res_ok.stderr}"
-        assert "Market JSON validation: 1/1 priced entries >=3 domains | errors=0, warnings=0" in res_ok.stdout
+        assert res_ok.stderr.strip() == "", res_ok.stderr
+        assert "Coverage: 4/4 (100.00%) | Release: ✅ Разрешён" in res_ok.stdout
 
-        wb = openpyxl.load_workbook(out_good)
+        wb = openpyxl.load_workbook(out_full)
         assert len(wb.sheetnames) == 5
         ws1 = wb["Сводная по КП"]
         ws2 = wb["Аудит КАЦ (421пр)"]
+        ws4 = wb["Сводка по чек-листу"]
 
-        # Sorted descending by total_no_vat:
-        # Row 6 (pos 1): Щит 100k -> ⚠️ [Проектировщик]
-        # Row 7 (pos 2): Светильник 75k -> ❌ [Поставщик]
-        # Row 8 (pos 3): Лоток 60k -> ❌ [Сметчик] (Нет в КАЦ)
-        # Row 9 (pos 4): Кабель 10k -> ✅ Принято (market green on H, I, L only!)
-        statuses_by_name = {}
-        recs_by_name = {}
-        for r in range(4, 8):
-            nm = ws2.cell(r, 4).value
-            st = ws2.cell(r, 6).value
-            rec = ws2.cell(r, 8).value
-            statuses_by_name[nm] = st
-            recs_by_name[nm] = rec
-            if st == "✅ Принято":
-                assert rec == "Исправления не требуются", f"Clean row should not request fixes: {rec}"
-            else:
-                assert rec != "Исправления не требуются", f"Flagged row ({st}) must have concrete action!"
-                assert any(tag in rec for tag in ("[Сметчик]", "[Поставщик]", "[Проектировщик]")), (
-                    f"Missing actor tag in rec: {rec}"
-                )
+        # Verify Sheet 1 market statuses (col O = 15) and programmatic mean (col L = 12)
+        assert ws1.cell(6, 15).value == "🟠 Цена по запросу"
+        assert ws1.cell(7, 15).value == "🟡 Частично проверено"
+        assert ws1.cell(8, 15).value == "🔴 Цена не найдена"
+        assert ws1.cell(9, 15).value == "🟢 Проверено"
+        assert ws1.cell(9, 12).value == 120.0  # programmatic mean of (115, 120, 125)
+        assert ws1.cell(7, 12).value is None   # partial MUST NOT populate L or color H/I/L
 
-        assert statuses_by_name["Щит автоматики ША-01"] == "⚠️ Требует уточнения"
-        assert "[Проектировщик]" in recs_by_name["Щит автоматики ША-01"]
-
-        assert statuses_by_name["Светильник светодиодный IP65"] == "❌ Критическая ошибка"
-        assert "[Поставщик]" in recs_by_name["Светильник светодиодный IP65"]
-
-        assert statuses_by_name["Лоток перфорированный 100х50"] == "❌ Критическая ошибка"
-        assert "[Сметчик]" in recs_by_name["Лоток перфорированный 100х50"]
-
-        assert statuses_by_name["Кабель ВВГнг(А)-LS 3х2,5"] == "✅ Принято"
-
-        # Verify cell-level market fill ONLY on H(8), I(9), L(12) for pos 4 (row 9), and NO fill on B(2), J(10), N(14)
         def _rgb(cell):
             return (cell.fill.fgColor.rgb or "")[-6:] if (cell.fill and cell.fill.fill_type == "solid" and cell.fill.fgColor) else "NONE"
 
+        # Verified row 9 -> green on H(8), I(9), L(12) ONLY
         assert _rgb(ws1.cell(9, 8)) == "E2EFDA"
         assert _rgb(ws1.cell(9, 9)) == "E2EFDA"
         assert _rgb(ws1.cell(9, 12)) == "E2EFDA"
         assert _rgb(ws1.cell(9, 2)) == "NONE"
         assert _rgb(ws1.cell(9, 10)) == "NONE"
         assert _rgb(ws1.cell(9, 14)) == "NONE"
+        # Partial row 7 -> NO fill on H, I, L
+        assert _rgb(ws1.cell(7, 8)) == "NONE"
+        assert _rgb(ws1.cell(7, 9)) == "NONE"
+        assert _rgb(ws1.cell(7, 12)) == "NONE"
+
+        # Verify Sheet 4 contains Market Completeness Control table
+        ws4_texts = [ws4.cell(r, 1).value for r in range(1, ws4.max_row + 1) if ws4.cell(r, 1).value]
+        assert any("Контроль полноты рыночной проверки" in str(t) for t in ws4_texts)
+        assert any("🟢 Проверено" in str(t) for t in ws4_texts)
+        assert any("ИТОГО охват поиска: 4/4 (100.00%)" in str(t) for t in ws4_texts)
+
+        # Verify actor tags on Sheet 2
+        for r in range(4, 8):
+            st = ws2.cell(r, 6).value
+            rec = ws2.cell(r, 8).value
+            if st == "✅ Принято":
+                assert rec == "Исправления не требуются"
+            else:
+                assert rec != "Исправления не требуются"
+                assert any(tag in rec for tag in ("[Сметчик]", "[Поставщик]", "[Проектировщик]"))
+
+        # 4. E2E CLI scale test: 521-position LSR -> 520/521 BLOCKED (exit 2), 521/521 PASSED (exit 0)!
+        lsr521_dir = os.path.join(tmp, "lsr521")
+        kac521_dir = os.path.join(tmp, "kac521")
+        os.makedirs(lsr521_dir)
+        os.makedirs(kac521_dir)
+        wb_l521 = openpyxl.Workbook()
+        ws_l521 = wb_l521.active
+        ws_l521.cell(5, 1, "ЛОКАЛЬНЫЙ СМЕТНЫЙ РАСЧЕТ № 01-01-01")
+        ws_l521.cell(16, 1, "Объект: 521")
+        ws_l521.cell(18, 1, "Основание")
+        ws_l521.cell(18, 2, "0024-ПД-ОВ")
+        for i in range(1, 522):
+            row_i = 41 + i
+            ws_l521.cell(row_i, 1, str(i))
+            ws_l521.cell(row_i, 2, f"ТЦ_20.1.01.01_78_7801112233_15.08.2026_02_{i}.1")
+            ws_l521.cell(row_i, 3, f"Позиция сметы №{i}")
+            ws_l521.cell(row_i, 8, "шт")
+            ws_l521.cell(row_i, 11, 1)
+            ws_l521.cell(row_i, 14, float(600 - i))
+            ws_l521.cell(row_i, 16, float(600 - i))
+        wb_l521.save(os.path.join(lsr521_dir, "ЛСР_521.xlsx"))
+
+        q521_path = os.path.join(tmp, "q521.json")
+        out_q521 = os.path.join(tmp, "out_q521.xlsx")
+        res_q521 = subprocess.run(
+            [
+                sys.executable, str(SCRIPTS_DIR / "build_kac_audit_workbook.py"),
+                "--lsr-dir", lsr521_dir, "--kac-dir", kac521_dir,
+                "--market-scope", "none", "--export-market-queue", q521_path,
+                "--audit-date", "2026-12-12", "--out", out_q521,
+            ],
+            capture_output=True, text=True, encoding="utf-8",
+        )
+        assert res_q521.returncode == 0, res_q521.stderr
+        q521 = json.loads(Path(q521_path).read_text(encoding="utf-8"))
+        assert len(q521["items"]) == 521
+
+        recs_520 = [
+            {"item_id": it["item_id"], "pos": it["pos"], "status": "not_found", "queries": [f"поз {it['pos']} цена"], "checked_at": "2026-12-12", "note": "0 цен"}
+            for it in q521["items"][:520]
+        ]
+        m520_path = os.path.join(tmp, "m520.json")
+        Path(m520_path).write_text(json.dumps({"schema_version": 2, "items": recs_520}, ensure_ascii=False), encoding="utf-8")
+        out_520_block = os.path.join(tmp, "should_block_520.xlsx")
+        res_520 = subprocess.run(
+            [
+                sys.executable, str(SCRIPTS_DIR / "build_kac_audit_workbook.py"),
+                "--lsr-dir", lsr521_dir, "--kac-dir", kac521_dir,
+                "--market-json", m520_path, "--market-scope", "all", "--strict-coverage",
+                "--audit-date", "2026-12-12", "--out", out_520_block,
+            ],
+            capture_output=True, text=True, encoding="utf-8",
+        )
+        assert res_520.returncode == 2
+        assert "Осталось обработать: 1" in res_520.stderr
+        assert "99.81%" in res_520.stderr
+        assert not os.path.exists(out_520_block)
+
+        recs_521 = recs_520 + [{
+            "item_id": q521["items"][520]["item_id"], "pos": 521,
+            "status": "not_found", "queries": ["поз 521 цена"], "checked_at": "2026-12-12", "note": "0 цен",
+        }]
+        m521_path = os.path.join(tmp, "m521.json")
+        Path(m521_path).write_text(json.dumps({"schema_version": 2, "items": recs_521}, ensure_ascii=False), encoding="utf-8")
+        out_521_ok = os.path.join(tmp, "ok_521.xlsx")
+        res_521 = subprocess.run(
+            [
+                sys.executable, str(SCRIPTS_DIR / "build_kac_audit_workbook.py"),
+                "--lsr-dir", lsr521_dir, "--kac-dir", kac521_dir,
+                "--market-json", m521_path, "--market-scope", "all", "--strict-coverage",
+                "--audit-date", "2026-12-12", "--out", out_521_ok,
+            ],
+            capture_output=True, text=True, encoding="utf-8",
+        )
+        assert res_521.returncode == 0, res_521.stderr
+        assert "Coverage: 521/521 (100.00%) | Release: ✅ Разрешён" in res_521.stdout
+        assert os.path.exists(out_521_ok)
 
 
 if __name__ == "__main__":
@@ -484,5 +810,7 @@ if __name__ == "__main__":
     test_pdf_pipeline_core_and_windows()
     test_pdf_matcher_and_homoglyphs()
     test_market_json_validator()
-    test_e2e_strict_market_and_actor_tags()
-    print("ALL KAC-AUDIT TESTS PASSED (5/5 suites)")
+    test_pareto_scope_math()
+    test_structured_v2_reconciliation_and_edge_cases()
+    test_e2e_strict_coverage_queue_and_521_cli()
+    print("ALL KAC-AUDIT TESTS PASSED (7/7 suites)")

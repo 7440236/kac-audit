@@ -15,6 +15,20 @@ import openpyxl
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
+_SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from market_validator import (
+    MARKET_STATUS_LABELS,
+    compute_item_id,
+    compute_pareto_scope,
+    export_market_queue,
+    extract_market_domains,
+    reconcile_market_coverage,
+    validate_market_json,
+)
+
 for _stream in (sys.stdout, sys.stderr):
     try:
         _stream.reconfigure(encoding="utf-8")
@@ -30,161 +44,6 @@ def norm_text(s):
 
 def norm_key(s):
     return norm_text(s).lower().replace("ё", "е")
-
-
-_URL_DOMAIN_RE = re.compile(
-    r"https?://([a-zA-Z0-9а-яА-ЯёЁ-]+(?:\.[a-zA-Z0-9а-яА-ЯёЁ-]+)+)",
-    re.IGNORECASE,
-)
-_BARE_DOMAIN_RE = re.compile(
-    r"(?<![@/\w.-])(?:www\.)?([a-zA-Z0-9а-яА-ЯёЁ-]+(?:\.[a-zA-Z0-9а-яА-ЯёЁ-]+)*\."
-    r"(?:ru|su|rf|com|net|org|shop|pro|market|store|online|info|biz|io|by|kz|рф))(?![\w-])",
-    re.IGNORECASE,
-)
-_MARKET_SLOP_PATTERNS = [
-    (re.compile(r"по\s+данным\s+открыт(?:ых|ым)\s+(?:источник|интернет-магазин|площадк)", re.IGNORECASE),
-     "обезличенная ссылка «по данным открытых источников/магазинов»"),
-    (re.compile(r"по\s+открытым\s+данным|по\s+данным\s+рынка", re.IGNORECASE),
-     "обезличенная ссылка «по открытым данным / данным рынка»"),
-    (re.compile(r"требуется\s+дополнительн(?:ый|ая)\s+(?:анализ|проработка)", re.IGNORECASE),
-     "размытая формулировка «требуется дополнительный анализ/проработка»"),
-    (re.compile(r"не\s+удалось\s+найти\s+достаточно\s+информации", re.IGNORECASE),
-     "размытая формулировка без числа найденных открытых цен"),
-    (re.compile(r"(?:цена\s+)?представляется\s+(?:завышенн|заниженн|адекватн)", re.IGNORECASE),
-     "размытая оценка «представляется завышенной/адекватной»"),
-    (re.compile(r"в\s+целом\s+(?:соответствует|в\s+рынке|адекватн)", re.IGNORECASE),
-     "размытая оценка «в целом соответствует/в рынке»"),
-    (re.compile(r"в\s+текущих\s+рыночных\s+условиях", re.IGNORECASE),
-     "водная вводная «в текущих рыночных условиях»"),
-]
-
-
-def extract_market_domains(note):
-    """Extract unique normalized supplier domains (without www.) from a market note."""
-    text = str(note or "")
-    seen = set()
-    domains = []
-    for regex in (_URL_DOMAIN_RE, _BARE_DOMAIN_RE):
-        for m in regex.finditer(text):
-            dom = m.group(1).lower().strip(".")
-            if dom.startswith("www."):
-                dom = dom[4:]
-            if dom and "." in dom and dom not in seen:
-                seen.add(dom)
-                domains.append(dom)
-    return domains
-
-
-def validate_market_json(mj):
-    """Validate market_prices.json for >=3 independent supplier domains and anti-slop hygiene.
-
-    Returns dict with keys: checked_priced, valid_priced, errors, warnings.
-    """
-    errors = []
-    warnings = []
-    checked_priced = 0
-    valid_priced = 0
-
-    def _check_priced(section_name, key, entry):
-        nonlocal checked_priced, valid_priced
-        if not isinstance(entry, dict):
-            return
-        avg_p = entry.get("avg_price_vat")
-        if avg_p in (None, "", 0, 0.0):
-            return
-        try:
-            if float(avg_p) <= 0:
-                return
-        except (TypeError, ValueError):
-            errors.append({
-                "code": "invalid_price",
-                "location": f"{section_name}[{key}]",
-                "message": f"некорректная avg_price_vat={avg_p!r}",
-            })
-            return
-
-        checked_priced += 1
-        note = str(entry.get("note") or "").strip()
-        domains = extract_market_domains(note)
-        entry_ok = True
-        if not note:
-            entry_ok = False
-            errors.append({
-                "code": "empty_note",
-                "location": f"{section_name}[{key}]",
-                "domains": [],
-                "message": "пустое примечание при заданной рыночной цене avg_price_vat",
-            })
-        elif len(domains) < 3:
-            entry_ok = False
-            errors.append({
-                "code": "insufficient_sources",
-                "location": f"{section_name}[{key}]",
-                "domains": domains,
-                "message": (
-                    f"найдено {len(domains)} уник. доменов из 3 требуемых "
-                    f"({', '.join(domains) if domains else 'нет ссылок'})"
-                ),
-            })
-
-        for pat, desc in _MARKET_SLOP_PATTERNS:
-            if pat.search(note):
-                warnings.append({
-                    "code": "vague_slop",
-                    "location": f"{section_name}[{key}]",
-                    "message": desc,
-                })
-
-        if entry_ok:
-            valid_priced += 1
-
-    for k, v in (mj.get("by_pos") or {}).items():
-        _check_priced("by_pos", k, v)
-    for k, v in (mj.get("by_name") or {}).items():
-        _check_priced("by_name", k, v)
-
-    for k, note_val in (mj.get("unverified_by_pos") or {}).items():
-        note = str(note_val or "").strip()
-        if not note:
-            warnings.append({
-                "code": "empty_unverified_note",
-                "location": f"unverified_by_pos[{k}]",
-                "message": "пустая причина непроверки",
-            })
-        else:
-            for pat, desc in _MARKET_SLOP_PATTERNS:
-                if pat.search(note):
-                    warnings.append({
-                        "code": "vague_slop",
-                        "location": f"unverified_by_pos[{k}]",
-                        "message": desc,
-                    })
-
-    for idx, rule in enumerate(mj.get("bespoke_rules") or []):
-        if not isinstance(rule, dict):
-            continue
-        note = str(rule.get("note") or "").strip()
-        if not note:
-            warnings.append({
-                "code": "empty_bespoke_note",
-                "location": f"bespoke_rules[{idx}]",
-                "message": "пустое пояснение в bespoke_rules",
-            })
-        else:
-            for pat, desc in _MARKET_SLOP_PATTERNS:
-                if pat.search(note):
-                    warnings.append({
-                        "code": "vague_slop",
-                        "location": f"bespoke_rules[{idx}]",
-                        "message": desc,
-                    })
-
-    return {
-        "checked_priced": checked_priced,
-        "valid_priced": valid_priced,
-        "errors": errors,
-        "warnings": warnings,
-    }
 
 
 _LATIN_TO_CYR_HOMOGLYPHS = str.maketrans({
@@ -801,9 +660,19 @@ def main():
     p.add_argument("--lsr-dir", required=True, help="Root folder containing LSR .xlsx files")
     p.add_argument("--kac-dir", required=True, help="Folder containing KAC .xlsx files")
     p.add_argument("--pdf-index", default="", help="Optional pdf_index.json from extract_pdfs.py")
-    p.add_argument("--market-json", default="", help="Optional market_prices.json with >=3 supplier open prices")
+    p.add_argument("--market-json", default="", help="Optional market_prices.json (structured v2 items[]/by_id{} or legacy by_pos{})")
+    p.add_argument("--market-scope", choices=("", "pareto", "all", "none"), default="",
+                   help="Market check scope: 'pareto' (80%% budget or >=50k RUB), 'all' (100%% of positions incl. minor), or 'none' (421/pr + PDF only)")
+    p.add_argument("--pareto-budget-pct", type=float, default=0.80,
+                   help="Budget share cutoff for Pareto scope (default: 0.80 = 80%%)")
+    p.add_argument("--pareto-min-sum", type=float, default=50000.0,
+                   help="Minimum position total without VAT (RUB) included in Pareto scope (default: 50000)")
+    p.add_argument("--export-market-queue", default="",
+                   help="Optional path to export sorted market-search queue JSON with stable item_id for batch processing")
+    p.add_argument("--strict-coverage", action="store_true",
+                   help="Post-registry strict gate: require 100%% documented coverage within chosen --market-scope, structured v2 offers[]/evidence_url/queries, no mass supplier rules, no duplicates/dangling entries (exit code 2 on violation)")
     p.add_argument("--strict-market", action="store_true",
-                   help="Fail with exit code 2 if any priced entry in --market-json has <3 unique supplier domains or empty note")
+                   help="Fail with exit code 2 if any priced entry in --market-json has <3 unique supplier domains, empty note, or (with --market-scope all) any position is unaccounted for")
     p.add_argument("--local-regions", default="санкт-петербург,ленинградск,гатчина,всеволожск,колпино,пушкин,мурино,шушары",
                    help="Comma-separated local region/city tokens matching construction site")
     p.add_argument("--region-label", default="СПб/ЛО", help="Short display label for construction region")
@@ -834,44 +703,20 @@ def main():
             pdf_file, doc_file, supplier=supplier, inn=inn, doc_date=doc_date, code=code
         )
 
-    # Load optional market JSON
-    market_by_pos, market_by_name, unverified_by_pos = {}, {}, {}
-    bespoke_sups, bespoke_rules = set(), []
-    minor_note = "Не проверено (мелкие комплектующие <50 тыс. руб. / нет 3 точных открытых совпадений, оставлено без заливки)"
-    market_val_report = None
-    if args.market_json and os.path.exists(args.market_json):
+    # Effective market scope: explicit flag or auto ('pareto' if --market-json exists, else 'none')
+    has_market_file = bool(args.market_json and os.path.exists(args.market_json))
+    if args.market_json and not has_market_file and (args.strict_coverage or args.strict_market):
+        print(f"[market-validator] [ERROR] Файл --market-json не найден: {args.market_json}", file=sys.stderr)
+        sys.exit(2)
+    market_scope = args.market_scope or ("pareto" if has_market_file else "none")
+    min_sum_k = int(round(args.pareto_min_sum / 1000.0)) if args.pareto_min_sum >= 1000 else int(round(args.pareto_min_sum))
+    minor_note = f"Вне отсечки Парето (мелкие комплектующие <{min_sum_k} тыс. руб., оставлено без заливки)"
+    mj_raw = {}
+    if market_scope != "none" and has_market_file:
         with open(args.market_json, encoding="utf-8") as f:
-            mj = json.load(f)
-        market_val_report = validate_market_json(mj)
-        if market_val_report["errors"] or market_val_report["warnings"]:
-            print(
-                f"[market-validator] {args.market_json}: "
-                f"{market_val_report['valid_priced']}/{market_val_report['checked_priced']} поз. с >=3 доменами; "
-                f"ошибок: {len(market_val_report['errors'])}, предупреждений: {len(market_val_report['warnings'])}",
-                file=sys.stderr,
-            )
-            for item in market_val_report["errors"][:15]:
-                print(f"  [ERROR] {item['location']}: {item['message']}", file=sys.stderr)
-            if len(market_val_report["errors"]) > 15:
-                print(f"  ... и еще {len(market_val_report['errors']) - 15} ошибок", file=sys.stderr)
-            for item in market_val_report["warnings"][:10]:
-                print(f"  [WARN]  {item['location']}: {item['message']}", file=sys.stderr)
-            if len(market_val_report["warnings"]) > 10:
-                print(f"  ... и еще {len(market_val_report['warnings']) - 10} предупреждений", file=sys.stderr)
-            if args.strict_market and market_val_report["errors"]:
-                print(
-                    "[market-validator] Прервано из-за --strict-market: "
-                    "добавьте >=3 уникальных домена поставщиков в примечания либо перенесите позиции в unverified_by_pos.",
-                    file=sys.stderr,
-                )
-                sys.exit(2)
-        market_by_pos = {int(k): v for k, v in mj.get("by_pos", {}).items()}
-        market_by_name = {norm_key(k): v for k, v in mj.get("by_name", {}).items()}
-        unverified_by_pos = {int(k): v for k, v in mj.get("unverified_by_pos", {}).items()}
-        bespoke_sups = set(mj.get("bespoke_suppliers", []))
-        bespoke_rules = mj.get("bespoke_rules", [])
-        if "minor_note" in mj:
-            minor_note = mj["minor_note"]
+            mj_raw = json.load(f)
+        if isinstance(mj_raw, dict) and "minor_note" in mj_raw:
+            minor_note = mj_raw["minor_note"]
 
     # 1. Load KAC files
     kac_by_code, kac_all = {}, []
@@ -1036,6 +881,79 @@ def main():
             a["kac"] = r["kac"]
 
     agg_list = sorted(agg.values(), key=lambda x: (-round(x["total_no_vat"], 2), norm_key(x["name"]), x["supplier"]))
+    for _item in agg_list:
+        _item["item_id"] = compute_item_id(
+            _item["name"], _item["unit"], _item["supplier"], _item["unit_price_no_vat"]
+        )
+
+    pareto_info = compute_pareto_scope(agg_list, args.pareto_budget_pct, args.pareto_min_sum)
+    pareto_pct_lbl = int(round(args.pareto_budget_pct * 100))
+
+    if args.export_market_queue:
+        q_path = export_market_queue(agg_list, pareto_info, vat_rate, args.export_market_queue, audit_date=args.audit_date)
+        print(f"Exported market-search queue ({len(agg_list)} items, Pareto={pareto_info['pareto_count']}): {q_path}")
+
+    # 3.5. Post-registry market coverage reconciliation & blocking gate (runs AFTER agg_list is built!)
+    market_recon = reconcile_market_coverage(
+        agg_list=agg_list,
+        mj=mj_raw,
+        market_scope=market_scope,
+        pareto_info=pareto_info,
+        minor_note=minor_note,
+        strict_coverage=args.strict_coverage,
+        strict_market=args.strict_market,
+    )
+    m_sum = market_recon["summary"]
+    m_errs = market_recon["errors"]
+    m_warns = market_recon["warnings"]
+    m_missing = market_recon["missing_in_scope"]
+
+    if m_errs or m_warns:
+        src_lbl = args.market_json or f"market-scope={market_scope}"
+        print(
+            f"[market-validator] {src_lbl} (scope={market_scope}): "
+            f"охват {m_sum['documented_in_scope']}/{m_sum['scope_items']} ({m_sum['coverage_pct']:.2f}%) | "
+            f"ошибок: {len(m_errs)}, предупреждений: {len(m_warns)}",
+            file=sys.stderr,
+        )
+        for err in m_errs[:20]:
+            print(f"  [ERROR] {err['location']}: {err['message']}", file=sys.stderr)
+        if len(m_errs) > 20:
+            print(f"  ... и еще {len(m_errs) - 20} ошибок", file=sys.stderr)
+        for wrn in m_warns[:15]:
+            print(f"  [WARN]  {wrn['location']}: {wrn['message']}", file=sys.stderr)
+        if len(m_warns) > 15:
+            print(f"  ... и еще {len(m_warns) - 15} предупреждений", file=sys.stderr)
+
+    should_block = (
+        (args.strict_coverage and not m_sum["release_allowed"])
+        or (args.strict_market and bool(m_errs))
+    )
+    if should_block:
+        sc = m_sum["status_counts"]
+        print(
+            f"[market-validator] ВЫПУСК ИТОГОВОГО ОТЧЕТА ЗАБЛОКИРОВАН (scope={market_scope}):\n"
+            f"  Всего уникальных позиций: {m_sum['total_items']} | В охвате ({market_scope}): {m_sum['scope_items']}\n"
+            f"  🟢 Проверено (>=3 поставщиков): {sc.get('verified', 0)} | "
+            f"🟡 Частично (1-2): {sc.get('partial', 0)} | "
+            f"🟠 По запросу: {sc.get('on_request', 0)} | "
+            f"🔴 Не найдено: {sc.get('not_found', 0)} | "
+            f"⚪ Поиск не выполнен: {sc.get('not_searched', 0)}\n"
+            f"  Охват поиска: {m_sum['documented_in_scope']}/{m_sum['scope_items']} ({m_sum['coverage_pct']:.2f}%) | "
+            f"Осталось обработать: {m_sum['remaining_in_scope']}",
+            file=sys.stderr,
+        )
+        if m_missing:
+            print("  Позиции, требующие допроверки:", file=sys.stderr)
+            for mi in m_missing[:25]:
+                print(
+                    f"    - поз. {mi['pos']} [id={mi['item_id']}] {mi['total_no_vat']:,.2f} руб. | "
+                    f"{mi['name'][:65]} -> {mi['reason']}",
+                    file=sys.stderr,
+                )
+            if len(m_missing) > 25:
+                print(f"    ... и еще {len(m_missing) - 25} позиций", file=sys.stderr)
+        sys.exit(2)
 
     # 4. Evaluate 11-point audit (8-point checklist + 421/pr)
     def eval_audit(kac, lsr_codes, lsr_name, lsr_price):
@@ -1403,20 +1321,39 @@ def main():
         ws.page_setup.fitToHeight = 0
         ws.print_title_rows = title_rows
 
+    def mkt_status_style(status_code):
+        if status_code == "verified":
+            return fl_green, f_green
+        if status_code in ("partial", "on_request"):
+            return fl_yellow, f_yellow
+        if status_code in ("not_found", "not_searched"):
+            return fl_red, f_red
+        return fl_none, f_data
+
     # === SHEET 1: Сводная по КП ===
     ws1 = wb.active
     ws1.title = "Сводная по КП"
     ws1.sheet_properties.tabColor = "1B365D"
     last1 = 5 + len(agg_list)
 
-    ws1.merge_cells("A1:N1")
+    ws1.merge_cells("A1:O1")
     ws1["A1"] = args.title
     ws1["A1"].font = f_title
     ws1["A1"].alignment = Alignment(horizontal="left", vertical="center")
     ws1.row_dimensions[1].height = 32
 
-    ws1.merge_cells("A2:N2")
-    ws1["A2"] = f"Источник: {len(lsr_files)} уник. ЛСР, {len(kac_files_seen)} КАЦ. НДС: {vat_pct_label}%. Дата аудита: {audit_dt.strftime('%d.%m.%Y')}. Заливка ячеек цены за ед. (H, I, L): зеленая <=20%, желтая 20-40%, красная >40%."
+    scope_desc = {
+        "pareto": f"Парето ({pareto_pct_lbl}% бюджета или >={min_sum_k} тыс. руб.)",
+        "all": "Полный (100% позиций, включая мелкие)",
+        "none": "Без рыночной проверки (только 421/пр + PDF)",
+    }[market_scope]
+
+    ws1.merge_cells("A2:O2")
+    ws1["A2"] = (
+        f"Источник: {len(lsr_files)} уник. ЛСР, {len(kac_files_seen)} КАЦ. НДС: {vat_pct_label}%. "
+        f"Дата аудита: {audit_dt.strftime('%d.%m.%Y')}. Режим рынка: {scope_desc}. "
+        f"Заливка ячеек цены за ед. (H, I, L): зеленая <=20%, желтая 20-40%, красная >40%."
+    )
     ws1["A2"].font = f_sub
     ws1["A2"].alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
     ws1.row_dimensions[2].height = 32
@@ -1433,9 +1370,9 @@ def main():
     # Row 4: Grouped Super-Headers
     for rng, title, fl in [
         ("A4:K4", "1. ОСНОВНЫЕ ДАННЫЕ ПО СМЕТАМ И КАЦ (СОРТИРОВКА ПО УБЫВАНИЮ СУММЫ)", fl_navy),
-        ("L4:N4", "2. РЫНОЧНАЯ ПРОВЕРКА (ОТКРЫТЫЕ ИСТОЧНИКИ)", fl_plum),
-        ("O4:AA4", "3. ЧЕК-ЛИСТ И ПРОВЕРКА ПО МЕТОДИКЕ № 421/ПР (можно свернуть)", fl_steel),
-        ("AB4:AE4", "4. ИТОГ АУДИТА И РЕКОМЕНДАЦИИ", fl_forest),
+        ("L4:O4", "2. РЫНОЧНАЯ ПРОВЕРКА (ОТКРЫТЫЕ ИСТОЧНИКИ)", fl_plum),
+        ("P4:AB4", "3. ЧЕК-ЛИСТ И ПРОВЕРКА ПО МЕТОДИКЕ № 421/ПР (можно свернуть)", fl_steel),
+        ("AC4:AF4", "4. ИТОГ АУДИТА И РЕКОМЕНДАЦИИ", fl_forest),
     ]:
         ws1.merge_cells(rng)
         c1s, c2s = rng.split(":")
@@ -1454,7 +1391,8 @@ def main():
         "Раздел ПД", "Ед. изм.", "Общее кол-во",
         "Цена за ед. без НДС, руб.", f"Цена за ед. с НДС {vat_pct_label}%, руб.",
         "Общая стоимость без НДС, руб.", f"Общая стоимость с НДС {vat_pct_label}%, руб.",
-        "Среднерыночная цена с НДС, руб.", "Отклонение от рынка, %", "Примечания (ссылки на >=3 поставщиков и цены)",
+        "Среднерыночная цена с НДС, руб.", "Отклонение от рынка, %",
+        "Примечания (поставщики, прямые ссылки, цены / результаты поиска)", "Статус поиска рынка",
         "Поз. в КАЦ", "Обосновывающий документ",
         "ЧЛ-1: Вид документа", "ЧЛ-2: Подпись и печать", "ЧЛ-3: Дата <= 6 мес.",
         "ЧЛ-4: Цена текущая", "ЧЛ-5: Соответствие проекту",
@@ -1468,35 +1406,38 @@ def main():
         c.font = f_hdr
         c.border = b_hdr
         c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
-        c.fill = fl_navy2 if ci <= 11 else (fl_plum2 if ci <= 14 else (fl_steel2 if ci <= 27 else fl_forest2))
+        c.fill = fl_navy2 if ci <= 11 else (fl_plum2 if ci <= 15 else (fl_steel2 if ci <= 28 else fl_forest2))
     ws1.row_dimensions[5].height = 50
 
     widths1 = {
         1: 7.5, 2: 53, 3: 30, 4: 16, 5: 21, 6: 10.5, 7: 15,
         8: 19.5, 9: 19.5, 10: 24, 11: 24,
-        12: 20.5, 13: 16, 14: 55,
-        15: 25, 16: 37,
-        17: 25, 18: 30, 19: 25, 20: 25, 21: 25, 22: 30, 23: 25, 24: 32,
-        25: 30, 26: 27.5, 27: 27.5,
-        28: 25, 29: 53, 30: 53, 31: 37
+        12: 20.5, 13: 16, 14: 55, 15: 24,
+        16: 25, 17: 37,
+        18: 25, 19: 30, 20: 25, 21: 25, 22: 25, 23: 30, 24: 25, 25: 32,
+        26: 30, 27: 27.5, 28: 27.5,
+        29: 25, 30: 53, 31: 53, 32: 37
     }
     for ci, w in widths1.items():
         ws1.column_dimensions[get_column_letter(ci)].width = w
-    ws1.column_dimensions.group("Q", "AA", outline_level=1, hidden=False)
+    ws1.column_dimensions.group("R", "AB", outline_level=1, hidden=False)
     ws1.sheet_properties.outlinePr.summaryRight = True
 
     # Data rows 6..last1
     total_budget = sum(x["total_no_vat"] for x in agg_list) or 1.0
-    verified_sum, bespoke_sum, bespoke_cnt, minor_cnt = 0.0, 0.0, 0, 0
+    verified_sum = 0.0
 
     for idx, item in enumerate(agg_list, 1):
         r = 5 + idx
         au = item["au"]
         est_vat = round(item["unit_price_no_vat"] * vat_mult, 2)
-        m_entry = market_by_pos.get(idx) or market_by_name.get(norm_key(item["name"]))
-        if m_entry and m_entry.get("avg_price_vat"):
-            avg_p = float(m_entry["avg_price_vat"])
-            m_note = m_entry.get("note", "")
+        m_res = market_recon["per_item"][idx]
+        m_status = m_res["status"]
+        m_status_lbl = m_res["status_label"]
+        m_note = m_res["note"]
+        avg_p = m_res["avg_price_vat"]
+
+        if m_status == "verified" and avg_p is not None and avg_p > 0:
             dev = abs((est_vat - avg_p) / avg_p)
             if dev <= 0.20:
                 pf, pfont = fl_green, f_green; mkt_cnt["green"] += 1
@@ -1509,37 +1450,13 @@ def main():
         else:
             avg_p, m_dev_formula = None, None
             pf, pfont = fl_none, f_data
-            matched_bespoke = None
-            if idx in unverified_by_pos:
-                matched_bespoke = unverified_by_pos[idx]
-            else:
-                for rule in bespoke_rules:
-                    sup_match = (not rule.get("supplier")) or (item["supplier"] == rule["supplier"])
-                    kw_list = rule.get("keywords", [])
-                    kw_match = (not kw_list) or any(kw in item["name"] for kw in kw_list)
-                    if sup_match and kw_match:
-                        matched_bespoke = rule["note"]
-                        break
-                if not matched_bespoke and item["supplier"] in bespoke_sups:
-                    matched_bespoke = f"Не проверено ({item['supplier']} - индивидуальный расчет / цена по запросу)"
-            if matched_bespoke:
-                m_note = matched_bespoke
-                bespoke_cnt += 1
-                bespoke_sum += item["total_no_vat"]
-            elif m_entry and m_entry.get("note"):
-                m_note = m_entry["note"]
-                bespoke_cnt += 1
-                bespoke_sum += item["total_no_vat"]
-            else:
-                m_note = minor_note if (market_by_pos or market_by_name or bespoke_rules or bespoke_sups) else ""
-                minor_cnt += 1
 
         vals = [
             idx, item["name"], item["supplier"], item["status_label"],
             "; ".join(sorted(item["sections"])), item["unit"], round(item["qty"], 4),
             round(item["unit_price_no_vat"], 2), f"=ROUND(H{r}*{vat_mult}, 2)",
             f"=ROUND(G{r}*H{r}, 2)", f"=ROUND(J{r}*{vat_mult}, 2)",
-            round(avg_p, 2) if avg_p is not None else None, m_dev_formula, m_note,
+            round(avg_p, 2) if avg_p is not None else None, m_dev_formula, m_note, m_status_lbl,
             au["kac_ref"], au["doc_file"],
             au["ch1"], au["ch2"], au["ch3"], au["ch4"], au["ch5"], au["ch6"], au["ch7"], au["ch8"],
             au["ch9"], au["ch10"], au["ch11"],
@@ -1558,10 +1475,14 @@ def main():
                 c.font = pfont if pf.fill_type else f_data
                 c.number_format = "+0.0%;-0.0%;0.0%"
                 c.alignment = Alignment(horizontal="right", vertical="top")
-            elif 17 <= ci <= 28:
-                fl, fn = ch_style(val, bold=(ci == 28))
+            elif ci == 15:
+                mfl, mfn = mkt_status_style(m_status)
+                c.fill, c.font = mfl, mfn
+                c.alignment = Alignment(horizontal="center", vertical="top", wrap_text=True)
+            elif 18 <= ci <= 29:
+                fl, fn = ch_style(val, bold=(ci == 29))
                 c.fill, c.font = fl, fn
-                c.alignment = Alignment(horizontal="center" if ci == 28 else "left", vertical="top", wrap_text=True)
+                c.alignment = Alignment(horizontal="center" if ci == 29 else "left", vertical="top", wrap_text=True)
             else:
                 c.fill = fl_none
                 c.font = f_bold if ci in (10, 11) else f_data
@@ -1578,21 +1499,34 @@ def main():
         set_row_h(ws1, r, widths1, min_h=25, max_h=165)
 
     v_cnt = sum(mkt_cnt.values())
-    ws1["L3"] = f"Проверено: {v_cnt} поз. ({verified_sum/total_budget*100:.1f}% бюджета)"
-    ws1["M3"] = f"Зел: {mkt_cnt['green']} | Желт: {mkt_cnt['yellow']} | Красн: {mkt_cnt['red']}"
-    ws1["N3"] = f"По запросу/инд. изг.: {bespoke_cnt} поз. ({bespoke_sum/total_budget*100:.1f}% бюджета); мелкие: {minor_cnt} поз. (без заливки)"
-    for ci in range(1, 32):
+    sc = m_sum["status_counts"]
+    if market_scope == "none":
+        ws1["L3"] = "Режим: без рыночной проверки (только 421/пр + PDF)"
+        ws1["M3"] = "Не выполнялась"
+        ws1["N3"] = "Рыночная сверка отключена (ячейки H, I, L без заливки)"
+        ws1["O3"] = "➖ Отключено"
+    else:
+        ws1["L3"] = f"Проверено (🟢): {v_cnt} поз. ({verified_sum/total_budget*100:.1f}% бюджета)"
+        ws1["M3"] = f"Зел: {mkt_cnt['green']} | Желт: {mkt_cnt['yellow']} | Красн: {mkt_cnt['red']}"
+        extra_out = f" | ➖ {sc.get('outside_pareto', 0)}" if market_scope == "pareto" else ""
+        ws1["N3"] = (
+            f"Охват поиска: {m_sum['documented_in_scope']}/{m_sum['scope_items']} ({m_sum['coverage_pct']:.1f}%) | "
+            f"🟢 {sc.get('verified', 0)} | 🟡 {sc.get('partial', 0)} | 🟠 {sc.get('on_request', 0)} | "
+            f"🔴 {sc.get('not_found', 0)} | ⚪ {sc.get('not_searched', 0)}{extra_out}"
+        )
+        ws1["O3"] = "✅ Охват 100%" if m_sum["release_allowed"] else f"❌ Неполный ({m_sum['remaining_in_scope']} ост.)"
+    for ci in range(1, 33):
         c = ws1.cell(3, ci)
         c.fill, c.border, c.font = fl_tot, b_tot, f_tot
         if ci in (10, 11):
             c.number_format = "#,##0.00"; c.alignment = Alignment(horizontal="right", vertical="center")
-        elif ci == 1:
-            c.alignment = Alignment(horizontal="center", vertical="center")
+        elif ci in (1, 15):
+            c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
         else:
             c.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
 
     ws1.freeze_panes = "C6"
-    ws1.auto_filter.ref = f"A5:AE{last1}"
+    ws1.auto_filter.ref = f"A5:AF{last1}"
     setup_print(ws1, "1:5", zoom=90)
 
     # === SHEET 2: Аудит КАЦ (421пр) ===
@@ -1781,8 +1715,75 @@ def main():
         elif ci in (3, 4): c.alignment = Alignment(horizontal="right", vertical="center"); c.number_format = "#,##0.00"
         elif ci == 5: c.alignment = Alignment(horizontal="right", vertical="center"); c.number_format = "0.0%"
 
+    # Market Search Completeness Control Block
+    mr = r_tot + 2
+    ws4.merge_cells(f"A{mr}:E{mr}")
+    ws4.cell(mr, 1, f"Контроль полноты рыночной проверки ({scope_desc})").font = f_title
+    ws4.row_dimensions[mr].height = 32
+    for ci, h in enumerate(["Показатель полноты", "Позиций", "Сумма без НДС, руб.", "Доля бюджета, %", "Статус / комментарий"], 1):
+        c = ws4.cell(mr + 1, ci, h); c.font, c.fill, c.border = f_hdr, fl_plum, b_hdr
+        c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+    ws4.row_dimensions[mr + 1].height = 38
+
+    sc_cnt = m_sum["status_counts"]
+    sc_sum = m_sum["status_sums"]
+    tb = m_sum["total_budget"] or 1.0
+    comp_rows = [
+        ("Всего уникальных позиций в реестре", m_sum["total_items"], m_sum["total_budget"], 1.0, scope_desc, fl_none, f_bold),
+        (f"В выбранном охвате ({market_scope})", m_sum["scope_items"], m_sum["scope_budget"], m_sum["scope_budget"] / tb,
+         "Подлежат обязательной документированной проверке" if market_scope != "none" else "Отключено пользователем", fl_none, f_data),
+    ]
+    if market_scope != "none":
+        comp_rows.extend([
+            ("🟢 Проверено (>= 3 независимых поставщиков)", sc_cnt.get("verified", 0), sc_sum.get("verified", 0.0), sc_sum.get("verified", 0.0) / tb,
+             f"Зел: {mkt_cnt['green']} | Желт: {mkt_cnt['yellow']} | Красн: {mkt_cnt['red']}", fl_green, f_green),
+            ("🟡 Частично проверено (1–2 поставщика)", sc_cnt.get("partial", 0), sc_sum.get("partial", 0.0), sc_sum.get("partial", 0.0) / tb,
+             "Без цветовой заливки H/I/L (< 3 поставщиков)", fl_yellow, f_yellow),
+            ("🟠 Цена по запросу (подтверждено URL)", sc_cnt.get("on_request", 0), sc_sum.get("on_request", 0.0), sc_sum.get("on_request", 0.0) / tb,
+             "Индивидуальное/проектное оборудование", fl_yellow, f_yellow),
+            ("🔴 Цена не найдена (поиск зафиксирован)", sc_cnt.get("not_found", 0), sc_sum.get("not_found", 0.0), sc_sum.get("not_found", 0.0) / tb,
+             "Зафиксированы запросы и результаты поиска", fl_red, f_red),
+            ("⚪ Поиск не выполнен (осталось обработать)", sc_cnt.get("not_searched", 0), sc_sum.get("not_searched", 0.0), sc_sum.get("not_searched", 0.0) / tb,
+             "Блокирует выпуск отчёта при --strict-coverage" if sc_cnt.get("not_searched", 0) else "Пропусков нет",
+             fl_red if sc_cnt.get("not_searched", 0) else fl_green, f_red if sc_cnt.get("not_searched", 0) else f_green),
+        ])
+        if market_scope == "pareto":
+            comp_rows.append((
+                "➖ Вне отсечки Парето (мелкие комплектующие)",
+                sc_cnt.get("outside_pareto", 0), sc_sum.get("outside_pareto", 0.0), sc_sum.get("outside_pareto", 0.0) / tb,
+                f"Ниже порога {pareto_pct_lbl}% бюджета / <{min_sum_k} тыс. руб.", fl_none, f_data,
+            ))
+        rel_lbl = "✅ Разрешён (охват 100%)" if m_sum["release_allowed"] else f"❌ Неполный охват (осталось {m_sum['remaining_in_scope']} поз.)"
+        rel_fl = fl_green if m_sum["release_allowed"] else fl_red
+        rel_fn = f_green if m_sum["release_allowed"] else f_red
+        comp_rows.append((
+            f"ИТОГО охват поиска: {m_sum['documented_in_scope']}/{m_sum['scope_items']} ({m_sum['coverage_pct']:.2f}%)",
+            m_sum["documented_in_scope"], m_sum["scope_budget"], m_sum["coverage_pct"] / 100.0,
+            rel_lbl, rel_fl, rel_fn,
+        ))
+    else:
+        comp_rows.append((
+            "Выпуск итогового отчёта (только 421/пр + PDF)",
+            m_sum["total_items"], m_sum["total_budget"], 1.0,
+            "✅ Разрешён (рыночная сверка отключена)", fl_green, f_green,
+        ))
+
+    for ci_row, (lbl, cnt_v, sum_v, pct_v, note_v, r_fl, r_fn) in enumerate(comp_rows, mr + 2):
+        ws4.row_dimensions[ci_row].height = 28
+        for ci, val in enumerate([lbl, cnt_v, round(sum_v, 2), pct_v, note_v], 1):
+            c = ws4.cell(ci_row, ci, val); c.border = b_cell
+            if ci in (1, 5):
+                c.fill, c.font = r_fl, r_fn
+                c.alignment = Alignment(horizontal="left" if ci == 1 else "center", vertical="center", wrap_text=True)
+            elif ci == 2:
+                c.fill, c.font = fl_none, f_bold; c.number_format = "#,##0"; c.alignment = Alignment(horizontal="center", vertical="center")
+            elif ci == 3:
+                c.fill, c.font = fl_none, f_data; c.number_format = "#,##0.00"; c.alignment = Alignment(horizontal="right", vertical="center")
+            else:
+                c.fill, c.font = fl_none, f_bold; c.number_format = "0.0%"; c.alignment = Alignment(horizontal="right", vertical="center")
+
     # Color Legend + Notes
-    lr = r_tot + 2
+    lr = mr + 2 + len(comp_rows) + 1
     ws4.merge_cells(f"A{lr}:E{lr}")
     ws4.cell(lr, 1, "Легенда цветовой кодировки в таблице").font = f_title
     ws4.row_dimensions[lr].height = 32
@@ -1902,11 +1903,27 @@ def main():
     print(f"Saved 5-sheet 11pt KAC Audit Workbook: {args.out}")
     print(f"LSRs: {len(lsr_files)} (excluded dups: {len(excluded_dups)}) | Raw TC: {len(raw_rows)} | Unique: {len(agg_list)} | VAT: {vat_pct_label}%")
     print("Audit status:", dict(overall_stats))
-    if market_val_report is not None:
+    sc_out = m_sum["status_counts"]
+    rel_txt = "✅ Разрешён" if m_sum["release_allowed"] else f"❌ Неполный охват (осталось {m_sum['remaining_in_scope']})"
+    print(
+        f"Market scope: {market_scope} | Coverage: {m_sum['documented_in_scope']}/{m_sum['scope_items']} ({m_sum['coverage_pct']:.2f}%) | "
+        f"Release: {rel_txt}"
+    )
+    if market_scope != "none":
         print(
-            f"Market JSON validation: {market_val_report['valid_priced']}/{market_val_report['checked_priced']} priced entries >=3 domains | "
-            f"errors={len(market_val_report['errors'])}, warnings={len(market_val_report['warnings'])}"
+            f"Market statuses: 🟢={sc_out.get('verified', 0)} 🟡={sc_out.get('partial', 0)} "
+            f"🟠={sc_out.get('on_request', 0)} 🔴={sc_out.get('not_found', 0)} "
+            f"⚪={sc_out.get('not_searched', 0)} ➖={sc_out.get('outside_pareto', 0)} | "
+            f"errors={len(m_errs)}, warnings={len(m_warns)}"
         )
+    print("Market scope preview (for Step 4 choice):")
+    print(
+        f"  [pareto] {pareto_pct_lbl}% budget ({pareto_info['by_budget_count']} pos) vs >={min_sum_k}k RUB ({pareto_info['by_threshold_count']} pos) "
+        f"-> {pareto_info['pareto_count']}/{pareto_info['total_count']} pos ({pareto_info['pareto_pct']:.1f}% budget, {pareto_info['pareto_sum']:,.0f} RUB); "
+        f"minor skipped: {pareto_info['minor_count']} pos ({pareto_info['minor_pct']:.1f}%)"
+    )
+    print(f"  [all]    {pareto_info['total_count']}/{pareto_info['total_count']} pos (100.0% budget, {pareto_info['total_budget']:,.0f} RUB)")
+    print(f"  [none]   0/{pareto_info['total_count']} pos (421/pr + PDF audit only)")
 
 
 if __name__ == "__main__":
